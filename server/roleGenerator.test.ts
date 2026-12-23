@@ -340,7 +340,7 @@ test("generatePerRole hands every role its planned budget, the rules, the trends
     assert.ok(prompt.includes("POSTING BODY") && prompt.includes("Priority JD keywords: Terraform"));
     assert.ok(prompt.includes("THE CANDIDATE'S BULLET RULES"));
     assert.ok(prompt.includes("JOB-MARKET SKILLS"));
-    assert.ok(prompt.includes("Set by the bullet planner: ") && prompt.includes("bullet rule - one of the 2 most recent roles"));
+    assert.ok(prompt.includes("Set by the bullet planner: ") && prompt.includes("bullet rule - one of the 3 most recent roles"));
     assert.ok(prompt.includes("TERMINOLOGY BAN"));
   }
   assert.equal(results[0].generation.budget, budgetPlan.budgets[0].label);

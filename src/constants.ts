@@ -46,10 +46,10 @@ export const MODEL_PRICING: Record<string, { input: number, output: number }> = 
   'gpt-4.5': { input: 75.00, output: 150.00 },
   'gpt-4o': { input: 2.50, output: 10.00 },
   'gpt-4o-mini': { input: 0.15, output: 0.60 },
-  // Gemini
-  'gemini-3.1-pro-preview': { input: 1.25, output: 5.00 },
-  'gemini-3-flash-preview': { input: 0.10, output: 0.40 },
-  'gemini-3.1-flash-lite': { input: 0.05, output: 0.20 },
+  // Gemini 4
+  'gemini-4-carbon': { input: 2.00, output: 12.00 },
+  'gemini-4-neon': { input: 3.00, output: 15.00 },
+  'gemini-4-hydrogen': { input: 1.50, output: 7.50 },
 };
 
 export const BACKGROUND_THEMES = [

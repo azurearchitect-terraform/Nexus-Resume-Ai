@@ -91,3 +91,225 @@ export function selectMasterSource(
     syncEditor: best !== null && !best.fromEditor && !hasUnsavedEdits(selected, editorText),
   };
 }
+
+interface BundledEduTarget {
+  institution: string;
+  degree: string;
+  semester: string;
+  expectedCompletion: string;
+}
+
+function bundledEducationTargets(bundledMaster: unknown): BundledEduTarget[] {
+  const edu = (bundledMaster as any)?.education;
+  if (!Array.isArray(edu)) return [];
+  return edu
+    .map((entry: any) => ({
+      institution: String(entry?.institution || entry?.school || "").trim().toLowerCase(),
+      degree: String(entry?.degree || "").trim().toLowerCase(),
+      semester: String(entry?.semester ?? entry?.sem ?? "").trim(),
+      expectedCompletion: String(entry?.expected_completion ?? "").trim(),
+    }))
+    .filter((entry) => entry.institution && entry.degree && (entry.semester || entry.expectedCompletion));
+}
+
+function institutionsMatch(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const norm = (s: string) => s.replace(/\([^)]*\)/g, " ").replace(/[^a-z0-9]+/g, " ").trim();
+  const na = norm(a);
+  const nb = norm(b);
+  if (!na || !nb) return false;
+  return na === nb || na.includes(nb) || nb.includes(na);
+}
+
+function degreesMatch(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const norm = (s: string) => s.replace(/[^a-z0-9]+/g, " ").trim();
+  const na = norm(a);
+  const nb = norm(b);
+  if (na === nb) return true;
+  if (na.includes(nb) || nb.includes(na)) return true;
+  return false;
+}
+
+function upgradeSemesterString(currentSem: string, targetSem: string): string | null {
+  const currentNum = Number(currentSem);
+  const targetNum = Number(targetSem);
+  if (Number.isFinite(currentNum) && Number.isFinite(targetNum) && currentNum < targetNum) {
+    return targetSem;
+  }
+  if (!Number.isFinite(targetNum)) return null;
+
+  // Handle "Pursuing (Sem 5)", "Sem - 5", "Sem 5", "Semester 5", "Sem - 5th"
+  const semFirst = currentSem.match(/^(.*?\b(?:sem(?:ester)?\s*[-–:]?\s*))(\d+)(st|nd|rd|th)?(.*)$/i);
+  if (semFirst && Number(semFirst[2]) < targetNum) {
+    const suffix = semFirst[3] ? (targetNum === 6 ? "th" : semFirst[3]) : "";
+    return `${semFirst[1]}${targetSem}${suffix}${semFirst[4]}`;
+  }
+
+  // Handle "5th Sem", "5th Semester", "Pursuing (5th Sem)"
+  const numFirst = currentSem.match(/^(.*?\b)(\d+)(st|nd|rd|th)?(\s*sem(?:ester)?\b.*)$/i);
+  if (numFirst && Number(numFirst[2]) < targetNum) {
+    const suffix = numFirst[3] ? (targetNum === 6 ? "th" : numFirst[3]) : "";
+    return `${numFirst[1]}${targetSem}${suffix}${numFirst[4]}`;
+  }
+
+  const embedded = currentSem.match(/^(.*?\b)(\d+)(st|nd|rd|th)?(\b.*)$/i);
+  if (embedded && Number(embedded[2]) < targetNum) {
+    const suffix = embedded[3] ? (targetNum === 6 ? "th" : embedded[3]) : "";
+    return `${embedded[1]}${targetSem}${suffix}${embedded[4]}`;
+  }
+  return null;
+}
+
+function reconcileEducationLine(line: string, target: BundledEduTarget): string {
+  if (!line.toLowerCase().includes(target.institution)) return line;
+  let updated = line;
+
+  // Replace stale March 2027 expected completion with the bundled target (e.g. June 2027)
+  if (target.expectedCompletion && /june\s*2027/i.test(target.expectedCompletion)) {
+    updated = updated.replace(/\bExpected\s*[:\-]?\s*Mar(?:ch)?\s*[-–]?\s*2027\b/gi, `Expected ${target.expectedCompletion}`);
+  }
+
+  if (Number(target.semester) === 6) {
+    updated = updated
+      .replace(
+        /\b(Sem(?:ester)?\s*(?:[-–:]\s*(?:Pursuing\s*\(\s*Sem\s*)?|[-–:\s]+))5(th)?(\s*\)?)\b/gi,
+        (_m, prefix, ord, tail) => `${prefix}${target.semester}${ord ? "th" : ""}${tail}`
+      )
+      .replace(
+        /\b5(th)?(\s*sem(?:ester)?)\b/gi,
+        (_m, ord, tail) => `${target.semester}${ord ? "th" : ""}${tail}`
+      );
+
+    // If the line mentions the target institution + Expected ... 2027 but has no semester token yet, insert Sem 6
+    if (!/\bsem(?:ester)?\b/i.test(updated) && /\|\s*Expected\b/i.test(updated)) {
+      updated = updated.replace(/(\|\s*)(Expected\b)/i, `$1Sem ${target.semester} | $2`);
+    }
+  }
+
+  return updated;
+}
+
+/**
+ * Updates stale semester values (e.g. "5" -> "6", "5th Sem" -> "6th Sem") and stale expected completion
+ * dates (e.g. "Expected March 2027" -> "Sem 6 | Expected June 2027") inside cached localStorage/Firestore
+ * master resumes when they match the bundled master resume's institution & degree.
+ */
+export function reconcileBundledEducationText(
+  rawText: string,
+  bundledMaster: unknown
+): { text: string; changed: boolean } {
+  const targets = bundledEducationTargets(bundledMaster);
+  if (!rawText || targets.length === 0) return { text: rawText, changed: false };
+
+  try {
+    const parsed = JSON.parse(rawText);
+    const { data, changed } = reconcileBundledEducationData(parsed, targets);
+    if (!changed) return { text: rawText, changed: false };
+    return { text: JSON.stringify(data, null, 2), changed: true };
+  } catch {
+    let updated = rawText;
+    let changed = false;
+    for (const target of targets) {
+      const next = reconcileEducationLine(updated, target);
+      if (next !== updated) {
+        updated = next;
+        changed = true;
+      }
+    }
+    return { text: updated, changed };
+  }
+}
+
+function reconcileBundledEducationData(
+  data: any,
+  targets: BundledEduTarget[]
+): { data: any; changed: boolean } {
+  if (!data || typeof data !== "object" || !Array.isArray(data.education)) {
+    return { data, changed: false };
+  }
+  let changed = false;
+  const nextEducation = data.education.map((entry: any) => {
+    if (typeof entry === "string") {
+      let updated = entry;
+      for (const target of targets) {
+        const next = reconcileEducationLine(updated, target);
+        if (next !== updated) {
+          updated = next;
+          changed = true;
+        }
+      }
+      return updated;
+    }
+    if (!entry || typeof entry !== "object") return entry;
+    const inst = String(entry.institution || entry.school || "").trim().toLowerCase();
+    const deg = String(entry.degree || "").trim().toLowerCase();
+    const match = targets.find((t) => institutionsMatch(t.institution, inst) && degreesMatch(t.degree, deg));
+    if (!match) return entry;
+
+    const updates: Record<string, unknown> = {};
+    let entryChanged = false;
+
+    if (match.semester) {
+      const currentSem = String(entry.semester ?? entry.sem ?? "").trim();
+      if (!currentSem) {
+        updates.semester = match.semester;
+        entryChanged = true;
+      } else if (currentSem !== match.semester) {
+        const nextSem = upgradeSemesterString(currentSem, match.semester);
+        if (nextSem && nextSem !== currentSem) {
+          updates.semester = nextSem;
+          entryChanged = true;
+        }
+      }
+    }
+
+    if (match.expectedCompletion && /june\s*2027/i.test(match.expectedCompletion)) {
+      const currentExpected = String(entry.expected_completion ?? "").trim();
+      if (/march\s*[-–]?\s*2027/i.test(currentExpected)) {
+        updates.expected_completion = match.expectedCompletion;
+        entryChanged = true;
+      }
+    }
+
+    if (!entryChanged) return entry;
+    changed = true;
+    const updated = { ...entry, ...updates };
+    if ("semester" in updates && "sem" in updated) delete updated.sem;
+    return updated;
+  });
+
+  if (!changed) return { data, changed: false };
+  return { data: { ...data, education: nextEducation }, changed: true };
+}
+
+export function reconcileBundledEducation(
+  resumes: MasterResume[],
+  bundledMaster: unknown
+): { resumes: MasterResume[]; changed: boolean } {
+  const targets = bundledEducationTargets(bundledMaster);
+  if (!Array.isArray(resumes) || targets.length === 0) return { resumes, changed: false };
+
+  let anyChanged = false;
+  const nextResumes = resumes.map((resume) => {
+    if (!resume || !resume.data) return resume;
+    if (typeof resume.data === "string") {
+      const { text, changed } = reconcileBundledEducationText(resume.data, bundledMaster);
+      if (!changed) return resume;
+      anyChanged = true;
+      try {
+        return { ...resume, data: JSON.parse(text) };
+      } catch {
+        return { ...resume, data: text as any };
+      }
+    }
+    const { data, changed } = reconcileBundledEducationData(resume.data, targets);
+    if (!changed) return resume;
+    anyChanged = true;
+    return { ...resume, data };
+  });
+
+  return { resumes: anyChanged ? nextResumes : resumes, changed: anyChanged };
+}

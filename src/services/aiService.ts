@@ -1,11 +1,12 @@
 import { GoogleGenAI } from "@google/genai";
 import { optimizeResume, getDecryptedKey } from "./geminiService";
+import { DEFAULT_GEMINI_MODEL, normalizeGeminiModel } from "../lib/aiConfig";
 
 export const optimizeFullResume = async (
   resumeData: any,
   jobDescription: string,
   targetRole: string,
-  aiEngine: string = "gemini-3-flash-preview",
+  aiEngine: string = DEFAULT_GEMINI_MODEL,
   audience: string = "Enterprise",
   config?: any
 ) => {
@@ -45,7 +46,7 @@ export const improveTextWithAI = async (
   try {
     const apiKey = await getDecryptedKey(context?.apiKey || '');
     const ai = new GoogleGenAI({ apiKey });
-    const modelName = context?.aiEngine || "gemini-3-flash-preview";
+    const modelName = normalizeGeminiModel(context?.aiEngine || DEFAULT_GEMINI_MODEL);
     
     const prompt = `
       You are a professional resume strategist.
@@ -90,7 +91,7 @@ export const rewriteSectionWithAI = async (
   try {
     const apiKey = await getDecryptedKey(context?.apiKey || '');
     const ai = new GoogleGenAI({ apiKey });
-    const modelName = context?.aiEngine || "gemini-3-flash-preview";
+    const modelName = normalizeGeminiModel(context?.aiEngine || DEFAULT_GEMINI_MODEL);
 
     const prompt = `
       You are a professional resume strategist.

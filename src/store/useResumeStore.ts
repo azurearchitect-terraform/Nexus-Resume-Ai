@@ -77,7 +77,7 @@ export const useResumeStore = create<ResumeStore>((set, get) => ({
   targetRole: '',
   audience: 'Technical Recruiter',
   isOptimizing: false,
-  aiEngine: 'gemini-3-flash-preview',
+  aiEngine: 'gemini-4-hydrogen',
   comparisonData: null,
 
   saveToHistory: () => {

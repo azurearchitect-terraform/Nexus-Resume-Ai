@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { AlertCircle, CheckCircle2, RefreshCw, Cpu, Database, Save } from 'lucide-react';
-import { auth } from '../firebase';
+import { doc, getDoc, setDoc, serverTimestamp } from 'firebase/firestore';
+import { auth, db } from '../firebase';
+import { normalizeAiProvider, sanitizeApiKey } from '../lib/aiConfig';
 
 export const ApiDiagnostics: React.FC = () => {
   const [results, setResults] = useState<{
@@ -11,9 +13,64 @@ export const ApiDiagnostics: React.FC = () => {
   const [openaiKey, setOpenaiKey] = useState("");
   const [updateStatus, setUpdateStatus] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
   const [keyMeta, setKeyMeta] = useState<{ geminiStatus: string, openaiStatus: string, type: string } | null>(null);
+  type LoadedClientKeys = { encryptedApiKey?: string; gemini?: string; openai?: string };
+  const [clientKeys, setClientKeys] = useState<LoadedClientKeys>({});
+
+  const loadFirestoreKeys = async (): Promise<LoadedClientKeys> => {
+    const currentUser = auth.currentUser;
+    if (!currentUser) return {};
+    try {
+      const snap = await getDoc(doc(db, 'users', currentUser.uid));
+      if (!snap.exists()) return {};
+      const data = snap.data() || {};
+      let gemini = '';
+      let openai = '';
+      const encryptedApiKey = typeof data.encryptedApiKey === 'string' ? data.encryptedApiKey : '';
+
+      if (encryptedApiKey) {
+        const res = await fetch('/api/decrypt-keys', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ encryptedKey: encryptedApiKey })
+        });
+        if (res.ok) {
+          const decrypted = await res.json();
+          gemini = sanitizeApiKey(decrypted.keys?.gemini);
+          openai = sanitizeApiKey(decrypted.keys?.openai);
+        }
+      }
+
+      if (Array.isArray(data.aiModels) && data.aiModels.length > 0) {
+        const sorted = [...data.aiModels].sort((a: any, b: any) => (b?.isActive ? 1 : 0) - (a?.isActive ? 1 : 0));
+        for (const m of sorted) {
+          const prov = normalizeAiProvider(m?.provider);
+          const k = sanitizeApiKey(m?.apiKey);
+          if (!k) continue;
+          if (prov === 'gemini' && !gemini) gemini = k;
+          if (prov === 'openai' && !openai) openai = k;
+        }
+      }
+
+      const loaded = { encryptedApiKey, gemini, openai };
+      setClientKeys(loaded);
+      return loaded;
+    } catch (e) {
+      console.error('[ApiDiagnostics] Failed to read Firestore keys:', e);
+      return {};
+    }
+  };
 
   const fetchKeyStatus = async () => {
     const idToken = await auth.currentUser?.getIdToken();
+    const loaded = await loadFirestoreKeys();
+    if (loaded.gemini || loaded.openai) {
+      setKeyMeta({
+        type: 'user',
+        geminiStatus: loaded.gemini ? `Firestore Key (${loaded.gemini.substring(0, 4)}...${loaded.gemini.slice(-4)})` : 'Not Configured',
+        openaiStatus: loaded.openai ? `Firestore Key (${loaded.openai.substring(0, 4)}...${loaded.openai.slice(-4)})` : 'Not Configured',
+      });
+      return;
+    }
     if (!idToken) return;
     try {
       const response = await fetch('/api/key-status', {
@@ -37,16 +94,21 @@ export const ApiDiagnostics: React.FC = () => {
     });
 
     const idToken = await auth.currentUser?.getIdToken();
+    const loaded = clientKeys.gemini || clientKeys.openai || clientKeys.encryptedApiKey ? clientKeys : await loadFirestoreKeys();
 
     // Gemini
     fetch('/api/diagnose/gemini', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ idToken })
+      body: JSON.stringify({
+        idToken,
+        encryptedKey: loaded.encryptedApiKey,
+        geminiKey: loaded.gemini,
+      })
     })
       .then(r => r.json())
       .then(data => {
-        setResults(prev => ({ ...prev, gemini: data.error ? { status: 'error', message: data.error } : { status: 'success' } }));
+        setResults(prev => ({ ...prev, gemini: data.error ? { status: 'error', message: data.error } : { status: 'success', message: data.model ? `Connected (${data.model})` : undefined } }));
       })
       .catch(() => setResults(prev => ({ ...prev, gemini: { status: 'error', message: 'Connection failed' } })));
 
@@ -54,7 +116,11 @@ export const ApiDiagnostics: React.FC = () => {
     fetch('/api/diagnose/openai', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ idToken })
+      body: JSON.stringify({
+        idToken,
+        encryptedKey: loaded.encryptedApiKey,
+        openaiKey: loaded.openai,
+      })
     })
       .then(r => r.json())
       .then(data => {
@@ -65,21 +131,37 @@ export const ApiDiagnostics: React.FC = () => {
 
   const updateKeys = async () => {
     setUpdateStatus('loading');
-    const idToken = await auth.currentUser?.getIdToken();
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      setUpdateStatus('error');
+      return;
+    }
     try {
-        const response = await fetch('/api/update-keys', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ idToken, geminiKey, openaiKey })
-        });
-        if (!response.ok) throw new Error('Failed to update keys');
-        setUpdateStatus('success');
-        fetchKeyStatus();
-        setGeminiKey("");
-        setOpenaiKey("");
-        setTimeout(() => setUpdateStatus('idle'), 3000);
+      const encResponse = await fetch('/api/encrypt-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          apiKey: JSON.stringify({ gemini: sanitizeApiKey(geminiKey), openai: sanitizeApiKey(openaiKey) }),
+          existingEncryptedKey: clientKeys.encryptedApiKey || ''
+        })
+      });
+      if (!encResponse.ok) throw new Error('Failed to encrypt keys');
+      const { encryptedKey } = await encResponse.json();
+
+      await setDoc(doc(db, 'users', currentUser.uid), {
+        userId: currentUser.uid,
+        encryptedApiKey: encryptedKey,
+        updatedAt: serverTimestamp()
+      }, { merge: true });
+
+      setUpdateStatus('success');
+      await fetchKeyStatus();
+      setGeminiKey("");
+      setOpenaiKey("");
+      setTimeout(() => setUpdateStatus('idle'), 3000);
     } catch (e) {
-        setUpdateStatus('error');
+      console.error(e);
+      setUpdateStatus('error');
     }
   };
 

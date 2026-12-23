@@ -1,4 +1,5 @@
 import { EngineConfig, EngineType } from './geminiService';
+import { DEFAULT_GEMINI_LITE_MODEL } from '../lib/aiConfig';
 
 export type TaskType = 
   | 'parse_resume'
@@ -62,11 +63,11 @@ export function routeTask(task: TaskType, config: RouterConfig): EngineConfig {
 
   const engineConfig = selectedEngine === 'gemini' ? config.geminiConfig : config.openaiConfig;
   
-  // USER REQUIREMENT: Use gemini-3.1-flash-lite for all tasks EXCEPT resume optimization and cover letters
-  if (selectedEngine === 'gemini' && task !== 'rewrite_resume' && task !== 'cover_letter') {
+  // Use lightweight Gemini model for auxiliary tasks unless caller explicitly pinned a custom model
+  if (selectedEngine === 'gemini' && !engineConfig.preserveModel && task !== 'rewrite_resume' && task !== 'cover_letter') {
     return {
       ...engineConfig,
-      model: 'gemini-3.1-flash-lite'
+      model: DEFAULT_GEMINI_LITE_MODEL
     };
   }
 

@@ -17,9 +17,9 @@ export function calculateCost(model: string, inputTokens: number, outputTokens: 
   let priceKey = model;
   if (model.includes('gpt-4o-mini')) priceKey = 'gpt-4o-mini';
   else if (model.includes('gpt-4o')) priceKey = 'gpt-4o';
-  else if (model.includes('gemini-3.1-pro')) priceKey = 'gemini-3.1-pro-preview';
-  else if (model.includes('gemini-3') || model.includes('gemini-3.1-flash')) priceKey = 'gemini-3-flash-preview';
-  else if (model.includes('gemini')) priceKey = 'gemini-3-flash-preview';
+  else if (model.includes('gemini-4-carbon') || model.includes('pro')) priceKey = 'gemini-4-carbon';
+  else if (model.includes('gemini-4-neon')) priceKey = 'gemini-4-neon';
+  else if (model.includes('gemini')) priceKey = 'gemini-4-hydrogen';
 
   const pricing = MODEL_PRICING[priceKey] || { input: 0, output: 0 };
   

@@ -24,6 +24,19 @@ import {
   scoreAudiencesByRules, type AudienceDecision,
 } from "../lib/audienceIntelligence";
 import { applyImpactAudit, computeImpactScore, resumeForAudit, ImpactScoreResult } from "../lib/impactScore";
+import {
+  DEFAULT_GEMINI_MODEL,
+  DEFAULT_GEMINI_LITE_MODEL,
+  extractErrorMessage,
+  formatAiErrorMessage,
+  getGeminiFallbackChain,
+  isAuthKeyError,
+  isRetryableAiError,
+  isZeroQuotaError,
+  normalizeGeminiModel,
+  sanitizeApiKey,
+  shouldFallbackModel,
+} from "../lib/aiConfig";
 
 export interface OptimizationResult {
   personal_info: {
@@ -100,7 +113,8 @@ export type EngineType = 'gemini' | 'openai';
 export interface EngineConfig {
   engine: EngineType;
   model: string;
-  apiKey?: string; // This will now hold the encrypted API key
+  apiKey?: string; // This will now hold the encrypted or raw API key
+  preserveModel?: boolean;
 }
 
 export interface OptimizeResumeOptions {
@@ -175,101 +189,93 @@ function extractJson(text: string): string {
   }
 }
 
-export async function getDecryptedKey(encryptedKey: string): Promise<string> {
+export async function getDecryptedKey(
+  encryptedKey: string,
+  provider: "gemini" | "openai" = "gemini"
+): Promise<string> {
+  const keyToDecrypt = sanitizeApiKey(encryptedKey);
+  const envFallback = sanitizeApiKey(
+    typeof process !== "undefined"
+      ? provider === "openai"
+        ? process.env.OPENAI_API_KEY
+        : process.env.GEMINI_API_KEY
+      : ""
+  );
+
+  if (!keyToDecrypt) return envFallback;
+  if (!keyToDecrypt.includes(":")) return keyToDecrypt;
+
   const idToken = await auth.currentUser?.getIdToken();
-  let keyToDecrypt = encryptedKey;
+  const response = await fetch("/api/decrypt-keys", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+    },
+    body: JSON.stringify({ encryptedKey: keyToDecrypt }),
+  });
 
-  if (!keyToDecrypt) return '';
-  if (!keyToDecrypt.includes(':')) return keyToDecrypt;
-
-  try {
-    const response = await fetch('/api/decrypt-keys', {
-      method: 'POST',
-      headers: { 
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${idToken}`
-      },
-      body: JSON.stringify({ encryptedKey: keyToDecrypt })
-    });
-    if (response.ok) {
-      const data = await response.json();
-      return data.keys?.gemini || data.keys?.openai || '';
-    }
-  } catch (e) {
-    console.warn("Failed to decrypt key:", e);
+  if (response.ok) {
+    const data = await response.json();
+    const resolved = sanitizeApiKey(
+      provider === "openai" ? data.keys?.openai : data.keys?.gemini
+    );
+    return resolved || envFallback;
   }
-  return process.env.GEMINI_API_KEY || '';
+
+  const errData = await response.json().catch(() => ({}));
+  if (errData?.details && String(errData.details).includes("DECRYPTION_FAILED")) {
+    throw new Error(errData.details);
+  }
+  return envFallback;
 }
 
-async function callAI(prompt: string, model: string, engine: EngineType, encryptedKey?: string) {
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function callAI(
+  prompt: string,
+  model: string,
+  engine: EngineType,
+  encryptedKey?: string,
+  fallbackGeminiKey?: string
+) {
   const idToken = await auth.currentUser?.getIdToken();
 
-  if (engine === 'openai' && !encryptedKey) {
-    throw new Error("OpenAI API Key is missing. Please save your profile first.");
+  if (engine === "openai" && !sanitizeApiKey(encryptedKey)) {
+    throw new Error("OpenAI API Key is missing. Please save your profile or add a model in AI Model Manager.");
   }
 
-  // Fallback Logic definitions
-  const FALLBACK_GEMINI_MODEL = "gemini-3.6-flash"; // Global fallback now 3.6 flash
-  const LITE_GEMINI_MODEL = "gemini-3.1-flash-lite"; // Feature fallback
-  
-  if (engine === 'gemini') {
-    // Gemini MUST be called from the frontend as per guidelines
+  const FALLBACK_GEMINI_MODEL = DEFAULT_GEMINI_MODEL;
+
+  if (engine === "gemini") {
     try {
-      const apiKey = await getDecryptedKey(encryptedKey || "");
-      
+      const apiKey = await getDecryptedKey(encryptedKey || "", "gemini");
+
       if (!apiKey) {
-        throw new Error("Gemini API key is missing. Please provide your own key in settings or contact the administrator.");
+        throw new Error("Gemini API key is missing. Please provide your own key in Profile Settings or AI Model Manager.");
       }
 
       const ai = new GoogleGenAI({ apiKey });
-      
-      // USER REQUIREMENT: Specific Fallback Chains
-      const getFallbackChain = (primaryModel: string): string[] => {
-        // High Thinking: Prioritize pro-preview for complex tasks
-        if (primaryModel === 'gemini-3.1-pro-preview' || primaryModel === 'gemini-pro') {
-          return ['gemini-3.1-pro-preview', 'gemini-3.1-flash-lite', 'gemini-3.6-flash'];
-        }
-        if (primaryModel === 'gemini-3.1-flash-lite') {
-          return ['gemini-3.1-flash-lite', 'gemini-3.6-flash'];
-        }
-        if (primaryModel === 'gemini-3.6-flash') {
-          return ['gemini-3.6-flash', 'gemini-3.1-flash-lite'];
-        }
-        
-        // Default catch-all fallback
-        return [primaryModel, 'gemini-3.1-flash-lite', 'gemini-3.6-flash'];
-      };
+      const chain = getGeminiFallbackChain(model);
 
-      const chain = getFallbackChain(model);
+      const executeWithFallback = async (modelChain: string[], primaryRetried = false): Promise<any> => {
+        const cleanModel = normalizeGeminiModel(modelChain[0]);
 
-      const executeWithFallback = async (modelChain: string[]): Promise<any> => {
-        const modelToTry = modelChain[0];
-        
-        // Clean model and handle legacy mappings
-        const cleanModel = modelToTry
-          .replace(':thinking', '')
-          .replace('gemini-1.5-pro', 'gemini-3.1-pro-preview')
-          .replace('gemini-1.5-flash', 'gemini-3.6-flash') // Redirect old flash to 3.5 flash
-          .replace('gemini-3-flash-preview', 'gemini-3.6-flash') // Clean up renamed models
-          .replace('gemini-pro', 'gemini-3.1-pro-preview');
-              
         const config: any = {
-          responseMimeType: prompt.toLowerCase().includes('json') ? "application/json" : "text/plain",
+          responseMimeType: prompt.toLowerCase().includes("json") ? "application/json" : "text/plain",
         };
 
-        // Use MEDIUM thinking for pro preview by default to balance cost and quality,
-        // unless it's a high-priority complex task or explicitly requested.
-        if (cleanModel === 'gemini-3.1-pro-preview') {
+        if (cleanModel === "gemini-4-carbon" || cleanModel === "gemini-4-neon") {
           config.thinkingConfig = { thinkingLevel: ThinkingLevel.MEDIUM };
-        } else if (cleanModel.includes('3.')) {
+        } else if (cleanModel.startsWith("gemini-4")) {
           config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
         }
 
         try {
-          const response = await ai.models.generateContent({ 
+          const response = await ai.models.generateContent({
             model: cleanModel,
             contents: prompt,
-            config
+            config,
           });
 
           return {
@@ -277,77 +283,77 @@ async function callAI(prompt: string, model: string, engine: EngineType, encrypt
             usage: {
               promptTokenCount: response.usageMetadata?.promptTokenCount || 0,
               candidatesTokenCount: response.usageMetadata?.candidatesTokenCount || 0,
-              totalTokenCount: response.usageMetadata?.totalTokenCount || 0
-            }
+              totalTokenCount: response.usageMetadata?.totalTokenCount || 0,
+            },
           };
         } catch (innerError: any) {
-          const errorMsg = String(innerError?.message || innerError).toLowerCase();
-          const isQuotaError = errorMsg.includes("quota") || 
-                               errorMsg.includes("429") || 
-                               errorMsg.includes("limit") || 
-                               errorMsg.includes("exhausted") ||
-                               errorMsg.includes("resource_exhausted") ||
-                               errorMsg.includes("rate_limit");
-          
-          if (modelChain.length > 1) {
-            const isProModel = modelToTry.includes('pro') || modelToTry.includes('thinking');
-            const shouldFallback = isQuotaError || isProModel || errorMsg.includes("not found") || errorMsg.includes("model");
+          const errorMsg = extractErrorMessage(innerError);
 
-            if (shouldFallback) {
-              console.warn(`[Gemini Service] Error on ${cleanModel}: ${errorMsg}. Falling back to ${modelChain[1]}...`);
-              return await executeWithFallback(modelChain.slice(1));
-            }
+          // Fail fast on invalid API keys instead of burning through fallback models
+          if (isAuthKeyError(innerError)) {
+            throw innerError;
           }
-          
+
+          // Never waste time retrying a hard limit:0 / daily-exhausted quota on the same model
+          if (!primaryRetried && isRetryableAiError(innerError) && !isZeroQuotaError(innerError)) {
+            const delayMs = 1000 + Math.random() * 300;
+            console.warn(`[Gemini Service] Transient 503/429 on ${cleanModel}, retrying once in ${Math.round(delayMs)}ms...`);
+            await sleep(delayMs);
+            return await executeWithFallback(modelChain, true);
+          }
+
+          if (modelChain.length > 1 && shouldFallbackModel(innerError, cleanModel)) {
+            console.warn(`[Gemini Service] Error on ${cleanModel}: ${errorMsg}. Falling back to ${modelChain[1]}...`);
+            return await executeWithFallback(modelChain.slice(1), true);
+          }
+
           throw innerError;
         }
       };
 
       return await executeWithFallback(chain);
-      
     } catch (error: any) {
-      let errorMessage = error?.message || String(error);
-      
-      // Try to parse Gemini error if it's a JSON string
-      try {
-        if (errorMessage.startsWith('{')) {
-          const parsed = JSON.parse(errorMessage);
-          if (parsed.error?.message) {
-            errorMessage = parsed.error.message;
-          }
-        }
-      } catch (e) {
-        // Not a JSON string, ignore
-      }
-
-      console.error("Gemini Frontend Error:", errorMessage);
-      throw new Error(errorMessage);
+      const formatted = formatAiErrorMessage(error);
+      console.error("Gemini Frontend Error:", formatted);
+      throw new Error(formatted);
     }
   } else {
-    // OpenAI and other engines can stay on the backend
     try {
-      const response = await fetch('/api/optimize', {
-        method: 'POST',
-        headers: { 
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${idToken}`
+      const response = await fetch("/api/optimize", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
         },
         body: JSON.stringify({
           prompt,
           model,
           engine,
-          encryptedKey
-        })
+          encryptedKey,
+        }),
       });
 
-      if (!response.ok) {
-        throw new Error("Backend AI Call Failed");
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data) {
+        const errMsg = data?.error || `Backend OpenAI call failed (HTTP ${response.status})`;
+        const err: any = new Error(errMsg);
+        err.status = response.status;
+        throw err;
       }
 
-      return await response.json();
-    } catch (error) {
+      return data;
+    } catch (error: any) {
+      const canFallbackToGemini =
+        !isAuthKeyError(error) &&
+        (Boolean(sanitizeApiKey(fallbackGeminiKey)) ||
+          (typeof encryptedKey === "string" && encryptedKey.includes(":")));
+
+      if (!canFallbackToGemini) {
+        throw new Error(formatAiErrorMessage(error));
+      }
+
       console.warn(`[AI Service] OpenAI failed, falling back to Gemini ${FALLBACK_GEMINI_MODEL}...`, error);
-      return await callAI(prompt, FALLBACK_GEMINI_MODEL, 'gemini', encryptedKey);
+      return await callAI(prompt, FALLBACK_GEMINI_MODEL, "gemini", fallbackGeminiKey || encryptedKey);
     }
   }
 }
@@ -425,10 +431,10 @@ export async function evaluateSuitability(
   const routedConfig = routeTask('evaluate_suitability', config);
   
   let modelToUse = routedConfig.model;
-  if (fastMode && routedConfig.engine === 'gemini') {
-    modelToUse = 'gemini-3.6-flash';
+  if (fastMode && routedConfig.engine === 'gemini' && !routedConfig.preserveModel) {
+    modelToUse = DEFAULT_GEMINI_MODEL;
   } else if (!modelToUse) {
-    modelToUse = routedConfig.engine === 'openai' ? 'gpt-4o-mini' : 'gemini-3.6-flash';
+    modelToUse = routedConfig.engine === 'openai' ? 'gpt-4o-mini' : DEFAULT_GEMINI_MODEL;
   }
 
   const prompt = `
@@ -704,10 +710,10 @@ export async function optimizeResume(
     if (config.mode === 'production') {
       // In Hybrid mode, fastMode forces Gemini to save costs
       engineToUse = 'gemini';
-      modelToUse = 'gemini-3.6-flash';
-    } else {
-      // In single-engine mode, just use the smaller model
-      modelToUse = routedConfig.engine === 'openai' ? 'gpt-4o-mini' : 'gemini-3.6-flash';
+      modelToUse = DEFAULT_GEMINI_MODEL;
+    } else if (!routedConfig.preserveModel) {
+      // In single-engine mode, only downsize if the user did not pin a specific model
+      modelToUse = routedConfig.engine === 'openai' ? 'gpt-4o-mini' : DEFAULT_GEMINI_MODEL;
     }
   }
 
@@ -730,7 +736,11 @@ export async function optimizeResume(
           mode,
           audience,
           customPrompt: [customPrompt, options.audienceBrief].filter(Boolean).join("\n\n"),
-          apiKey: config.openaiConfig.apiKey,
+          apiKey: config.openaiConfig.apiKey || config.geminiConfig.apiKey,
+          geminiApiKey: config.geminiConfig.apiKey,
+          openaiApiKey: config.openaiConfig.apiKey,
+          geminiModel: config.geminiConfig.model,
+          openaiModel: config.openaiConfig.model,
           pipelineType,
           targetCompany: promptCompany,
           brainDump,
@@ -738,6 +748,15 @@ export async function optimizeResume(
           ...trendRequest
         })
       });
+
+      if (!response.ok) {
+        const errBody = await response.json().catch(() => null);
+        const errDetail = errBody?.details || errBody?.error || "";
+        if (errDetail.includes("DECRYPTION_FAILED") || response.status === 401) {
+          throw new Error(errDetail || "Authentication or API key error in V2 pipeline.");
+        }
+        throw new Error(errDetail || `V2 pipeline returned HTTP ${response.status}`);
+      }
 
       if (response.ok) {
         const data = await response.json();
@@ -806,7 +825,10 @@ export async function optimizeResume(
 
         return applyDeterministicAnalysis(fixTitle(parsed), resumeText, jobDescription, analysisOptions);
       }
-    } catch (e) {
+    } catch (e: any) {
+      if (isAuthKeyError(e) || String(e?.message || "").includes("DECRYPTION_FAILED")) {
+        throw e;
+      }
       console.warn("V2 Pipeline failed, falling back to legacy optimization:", e);
     }
   }
@@ -837,7 +859,7 @@ export async function optimizeResume(
       : undefined,
   });
 
-  const maxRetries = 5;
+  const maxRetries = 2;
   let retryCount = 0;
   let currentModel = modelToUse;
 
@@ -845,7 +867,13 @@ export async function optimizeResume(
     try {
       // Use the potentially overridden engine and model
       const currentApiKey = engineToUse === 'openai' ? config.openaiConfig.apiKey : config.geminiConfig.apiKey;
-      const data = await callAI(prompt, currentModel, engineToUse, currentApiKey);
+      const data = await callAI(
+        prompt,
+        currentModel,
+        engineToUse,
+        currentApiKey,
+        engineToUse === 'openai' ? config.geminiConfig.apiKey : undefined
+      );
       const rawResult = data.result || "";
       const resultText = extractJson(rawResult);
 
@@ -919,31 +947,16 @@ export async function optimizeResume(
       }
     } catch (error: any) {
       const errorString = String(error?.message || error).toLowerCase();
-      const isRateLimit = errorString.includes("429") || 
-                         errorString.includes("resource_exhausted") ||
-                         errorString.includes("quota") ||
-                         errorString.includes("exhausted") ||
-                         errorString.includes("limit") ||
-                         errorString.includes("rate limit");
       const isJsonError = errorString.includes("json_parsing_error") || 
                           errorString.includes("empty or malformed") ||
                           errorString.includes("no response") ||
                           errorString.includes("invalid response format");
       
-      if ((isRateLimit || isJsonError) && retryCount < maxRetries) {
+      // callAI already runs retry + the full Gemini 4 fallback chain; only retry outer loop on malformed JSON
+      if (isJsonError && retryCount < maxRetries) {
         retryCount++;
-        
-        // Fallback to Flash if Pro fails with rate limit or JSON error
-        if (engineToUse === 'gemini' && (currentModel.includes('pro') || currentModel.includes('3.1-pro'))) {
-          console.log(`Error hit on Gemini Pro. Falling back to Gemini 3.1 Flash Lite for retry ${retryCount}...`);
-          currentModel = 'gemini-3.1-flash-lite';
-        }
-
-        const delay = Math.pow(2, retryCount) * 2000 + Math.random() * 1000;
-        const retryMsg = isRateLimit 
-          ? `AI API quota exceeded. Retrying with exponential backoff (${retryCount}/${maxRetries})...`
-          : `Invalid AI response format. Retrying (${retryCount}/${maxRetries})...`;
-          
+        const delay = 1000;
+        const retryMsg = `Invalid AI response format. Retrying (${retryCount}/${maxRetries})...`;
         console.warn(`${retryMsg} (Delay: ${Math.round(delay)}ms)`);
         await new Promise(resolve => setTimeout(resolve, delay));
         continue;
@@ -1163,7 +1176,7 @@ export async function analyzeAudienceDecision(
     let decision: AudienceDecision;
     try {
       const model = options.fastMode
-        ? routed.engine === "gemini" ? "gemini-3.1-flash-lite" : "gpt-4o-mini"
+        ? routed.engine === "gemini" ? DEFAULT_GEMINI_LITE_MODEL : "gpt-4o-mini"
         : routed.model;
       const response = await Promise.race([
         callAI(buildAudiencePrompt(jobDescription, targetRole), model, routed.engine, routed.apiKey),
@@ -1476,7 +1489,7 @@ export async function autoSelectPlayerCoachRole(
   `;
 
   try {
-    const data = await callAI(prompt, 'gemini-3.6-flash', 'gemini', routedConfig.apiKey);
+    const data = await callAI(prompt, routedConfig.model || DEFAULT_GEMINI_MODEL, routedConfig.engine, routedConfig.apiKey);
     const resultText = extractJson(data.result || "");
     const parsed = JSON.parse(resultText);
     return parsed.isPlayerCoach;
@@ -1526,7 +1539,7 @@ export async function rankMasterResumes(
   `;
 
   try {
-    const data = await callAI(prompt, "gemini-3.6-flash", "gemini", routedConfig.apiKey);
+    const data = await callAI(prompt, routedConfig.model || DEFAULT_GEMINI_MODEL, routedConfig.engine, routedConfig.apiKey);
     const resultText = extractJson(data.result || "");
     return JSON.parse(resultText || "[]");
   } catch (error) {
@@ -1543,8 +1556,6 @@ export async function selectBestMasterResume(
   if (!masters || masters.length === 0) return null;
 
   const routedConfig = routeTask('rewrite_resume', config);
-  const apiKey = await getDecryptedKey(routedConfig.apiKey || '');
-  const ai = new GoogleGenAI({ apiKey });
 
   const mastersSummary = masters.map((m) => {
     const content = typeof m.data === 'string' ? m.data : JSON.stringify(m.data);
@@ -1581,16 +1592,8 @@ export async function selectBestMasterResume(
   `;
 
   try {
-    const apiKey = await getDecryptedKey(routedConfig.apiKey || '');
-    const ai = new GoogleGenAI({ apiKey });
-    
-    const response = await ai.models.generateContent({
-      model: "gemini-3.6-flash",
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      config: { responseMimeType: "application/json" }
-    });
-    
-    const text = response.text || "";
+    const data = await callAI(prompt, routedConfig.model || DEFAULT_GEMINI_MODEL, routedConfig.engine, routedConfig.apiKey);
+    const text = extractJson(data.result || "");
     const parsed = JSON.parse(text);
     
     // Validate that the returned ID actually exists in the masters list

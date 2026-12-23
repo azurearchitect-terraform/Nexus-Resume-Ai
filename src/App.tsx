@@ -81,6 +81,12 @@ import { useFormatting, DEFAULT_STYLE } from './context/FormattingContext';
 import { optimizeResume, fetchJobDescription, analyzeAudienceDecision, evaluateSuitability, OptimizationResult, EngineType, EngineConfig, autoSelectPlayerCoachRole, selectBestMasterResume, startDeepResearch, getDeepResearchStatus } from './services/geminiService';
 import Markdown from 'react-markdown';
 import { RouterConfig } from './services/aiRouter';
+import {
+  DEFAULT_GEMINI_MODEL,
+  formatAiErrorMessage,
+  normalizeAiProvider,
+  sanitizeApiKey,
+} from './lib/aiConfig';
 import { extractTextFromPDFFile } from './lib/pdfUtils';
 import { saveAs } from 'file-saver';
 
@@ -126,7 +132,7 @@ import CorporateProgressLoader from './components/CorporateProgressLoader';
 import { AuthModal } from './components/AuthModal';
 import { TermsModal } from './components/TermsModal';
 import { describeMatchScore } from './lib/matchScore';
-import { selectMasterSource, type MasterComparison } from './lib/masterSelection';
+import { reconcileBundledEducation, reconcileBundledEducationText, selectMasterSource, type MasterComparison } from './lib/masterSelection';
 import { fetchJobMarketTrends } from './lib/trendClient';
 import {
   OLD_IMPORT_DAYS,
@@ -183,10 +189,29 @@ function loadTrendImport(): TrendImportRecord | null {
   }
 }
 
+function isLegacyBulletRulesDefault(rules: BulletRules): boolean {
+  const isOld32Default =
+    rules.pageFit.maxTotalBullets === 32 &&
+    rules.recent.min === 6 &&
+    rules.recent.max === 7 &&
+    rules.platform.min === 4 &&
+    rules.platform.max === 5;
+  const isPrevious2RecentDefault =
+    rules.pageFit.maxTotalBullets === 22 &&
+    rules.recent.count === 2 &&
+    rules.recent.min === 4 &&
+    rules.recent.max === 5 &&
+    rules.platform.min === 2 &&
+    rules.platform.max === 3;
+  return isOld32Default || isPrevious2RecentDefault;
+}
+
 function loadSavedBulletRules(): BulletRules {
   try {
     const saved = localStorage.getItem(BULLET_RULES_STORAGE_KEY);
-    return (saved && normalizeBulletRules(JSON.parse(saved))) || defaultBulletRules();
+    const parsed = saved && normalizeBulletRules(JSON.parse(saved));
+    if (!parsed || isLegacyBulletRulesDefault(parsed)) return defaultBulletRules();
+    return parsed;
   } catch {
     return defaultBulletRules();
   }
@@ -369,65 +394,51 @@ export default function App() {
   const [isFetchingKeys, setIsFetchingKeys] = useState(false);
 
   const fetchKeysFromFirebase = async (isManual = false) => {
-    // We use auth.currentUser (or the 'user' state)
     const currentUser = auth.currentUser || user;
-    if (!currentUser && isManual) {
-      showToast("Please login first to fetch keys from your profile.", "error");
+    if (!currentUser) {
+      if (isManual) showToast("Please login first to fetch keys from your profile.", "error");
       return;
     }
-    
+
     setIsFetchingKeys(true);
     try {
-      console.log("[App] Fetching keys from Firebase...");
-      let finalEncryptedKey = '';
-      let keyFound = false;
+      console.log("[App] Fetching user keys from Firestore...");
+      const docRef = doc(db, 'users', currentUser.uid);
+      const docSnap = await getDoc(docRef);
+      const docData = docSnap.exists() ? docSnap.data() : null;
+      const finalEncryptedKey = docData?.encryptedApiKey || '';
 
-      if (currentUser) {
-        const docRef = doc(db, 'users', currentUser.uid);
-        const docSnap = await getDoc(docRef);
-        if (docSnap.exists() && docSnap.data().encryptedApiKey) {
-          finalEncryptedKey = docSnap.data().encryptedApiKey;
-          keyFound = true;
-        }
+      if (docData?.aiModels && Array.isArray(docData.aiModels)) {
+        setAiModels(docData.aiModels);
       }
 
-      if (!keyFound) {
-        // Fallback to admin key
-        console.log("[App] Checking admin fallback...");
-        const adminDoc = await getDoc(doc(db, 'users', 'admin')).catch(() => null);
-        if (adminDoc && adminDoc.exists() && adminDoc.data().encryptedApiKey) {
-          finalEncryptedKey = adminDoc.data().encryptedApiKey;
-          keyFound = true;
-        }
-      }
-
-      if (keyFound && finalEncryptedKey) {
+      if (finalEncryptedKey) {
         setEncryptedApiKey(finalEncryptedKey);
         setIsApiKeySaved(true);
-        
-        // Decrypt for UI
+
         try {
-          const idToken = currentUser ? await currentUser.getIdToken() : "";
+          const idToken = await currentUser.getIdToken();
           const decryptResponse = await fetch('/api/decrypt-keys', {
             method: 'POST',
-            headers: { 
+            headers: {
               'Content-Type': 'application/json',
               'Authorization': idToken ? `Bearer ${idToken}` : ""
             },
             body: JSON.stringify({ encryptedKey: finalEncryptedKey })
           });
-          
+
           if (decryptResponse.ok) {
             const decryptData = await decryptResponse.json();
             if (decryptData.keys) {
-              setGeminiApiKey(decryptData.keys.gemini || '');
-              setOpenaiApiKey(decryptData.keys.openai || '');
-              if (isManual) showToast("Successfully get api and inserted in system", "success");
+              setGeminiApiKey(sanitizeApiKey(decryptData.keys.gemini));
+              setOpenaiApiKey(sanitizeApiKey(decryptData.keys.openai));
+              if (isManual) showToast("Loaded your personal API keys from Firebase", "success");
             }
           } else {
-            const errData = await decryptResponse.json();
+            const errData = await decryptResponse.json().catch(() => ({}));
             if (errData.details && errData.details.includes('DECRYPTION_FAILED')) {
-              showToast("Encryption key mismatch. Please re-save your API keys in Profile settings.", "error");
+              setIsApiKeySaved(false);
+              showToast("Saved API keys could not be decrypted. Please clean up and re-save your API keys in Profile settings.", "error");
             } else if (isManual) {
               showToast("Fetched encrypted key, but decryption failed.", "error");
             }
@@ -437,7 +448,11 @@ export default function App() {
           if (isManual) showToast("Failed to decrypt keys.", "error");
         }
       } else {
-        if (isManual) showToast("No API keys found in your profile or system fallback.", "error");
+        setEncryptedApiKey('');
+        setGeminiApiKey('');
+        setOpenaiApiKey('');
+        setIsApiKeySaved(false);
+        if (isManual) showToast("No personal API keys found in your Firebase profile.", "info");
       }
     } catch (err) {
       console.error("Error fetching keys:", err);
@@ -461,7 +476,8 @@ export default function App() {
          const docRef = doc(db, 'users', user.uid);
          const docSnap = await getDoc(docRef);
          if (docSnap.exists() && docSnap.data().masterResume) {
-            setResumeText(docSnap.data().masterResume);
+            const { text: reconciledText } = reconcileBundledEducationText(docSnap.data().masterResume, defaultMasterResume);
+            setResumeText(reconciledText);
          }
        };
        loadFromFirestore();
@@ -472,11 +488,25 @@ export default function App() {
 
   const [masterResumes, setMasterResumes] = useState<MasterResume[]>(() => {
     const saved = localStorage.getItem('masterResumes');
-    return saved ? JSON.parse(saved) : [{ 
+    if (saved) {
+      try {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const { resumes, changed } = reconcileBundledEducation(parsed, defaultMasterResume);
+          if (changed) {
+            localStorage.setItem('masterResumes', JSON.stringify(resumes));
+          }
+          return resumes;
+        }
+      } catch {
+        // Fall back to defaultMasterResume below
+      }
+    }
+    return [{ 
       id: 'default', 
       name: 'Default Resume', 
       description: 'Main master resume', 
-      data: defaultMasterResume, 
+      data: defaultMasterResume as any, 
       createdAt: Date.now(),
       isActive: true
     }];
@@ -599,14 +629,12 @@ export default function App() {
   const [confirmDialog, setConfirmDialog] = useState<{ message: string, onConfirm: () => void, onCancel: () => void } | null>(null);
 
   useEffect(() => {
-    if (encryptedApiKey) {
-      setEngineConfig(prev => ({
-        ...prev,
-        gemini: { ...prev.gemini, apiKey: encryptedApiKey },
-        openai: { ...prev.openai, apiKey: encryptedApiKey },
-      }));
-    }
-  }, [encryptedApiKey]);
+    setEngineConfig(prev => ({
+      ...prev,
+      gemini: { ...prev.gemini, apiKey: encryptedApiKey || sanitizeApiKey(geminiApiKey) },
+      openai: { ...prev.openai, apiKey: encryptedApiKey || sanitizeApiKey(openaiApiKey) },
+    }));
+  }, [encryptedApiKey, geminiApiKey, openaiApiKey]);
 
   const showToast = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
     setToast({ message, type });
@@ -628,8 +656,14 @@ export default function App() {
             const data = docSnap.data();
             setShowTermsModal(false);
             if (data.masterResumes && Array.isArray(data.masterResumes) && data.masterResumes.length > 0) {
-              setMasterResumes(data.masterResumes);
-              localStorage.setItem('masterResumes', JSON.stringify(data.masterResumes));
+              const { resumes: reconciledResumes, changed } = reconcileBundledEducation(data.masterResumes, defaultMasterResume);
+              setMasterResumes(reconciledResumes);
+              localStorage.setItem('masterResumes', JSON.stringify(reconciledResumes));
+              const activeMaster = reconciledResumes.find((r: MasterResume) => r.id === selectedResumeId) || reconciledResumes.find((r: MasterResume) => r.isActive) || reconciledResumes[0];
+              if (changed && activeMaster?.data) {
+                setResumeText(JSON.stringify(activeMaster.data, null, 2));
+                void setDoc(doc(db, 'users', currentUser.uid), { masterResumes: reconciledResumes, updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
+              }
               
               // If we just loaded from Firestore, don't trigger an immediate sync back
               isInitialLoad.current = true; 
@@ -641,13 +675,25 @@ export default function App() {
               }, 1000);
             } else if (data.masterResume) {
               // Backward compatibility
-                setResumeText(data.masterResume);
+              const { text: reconciledText, changed } = reconcileBundledEducationText(data.masterResume, defaultMasterResume);
+              setResumeText(reconciledText);
+              if (changed) {
+                void setDoc(doc(db, 'users', currentUser.uid), { masterResume: reconciledText, updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
+              }
             }
             if (data.customPrompt) {
               setCustomPrompt(data.customPrompt);
             }
             const savedBulletRules = normalizeBulletRules(data.bulletRules);
-            if (savedBulletRules) setBulletRules(savedBulletRules);
+            if (savedBulletRules) {
+              // Migrate older dense default (32 bullets / 6-7 recent / 4-5 platform) to uncrowded 2-page defaults
+              const isLegacyDefault = isLegacyBulletRulesDefault(savedBulletRules);
+              const nextRules = isLegacyDefault ? defaultBulletRules() : savedBulletRules;
+              setBulletRules(nextRules);
+              if (isLegacyDefault) {
+                void setDoc(doc(db, 'users', currentUser.uid), { bulletRules: nextRules, updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
+              }
+            }
             if (typeof data.followLinkedInTrends === 'boolean') {
               setFollowLinkedInTrends(data.followLinkedInTrends);
             }
@@ -694,16 +740,20 @@ export default function App() {
                     if (decryptData.keys.gemini) setGeminiApiKey(decryptData.keys.gemini);
                     if (decryptData.keys.openai) setOpenaiApiKey(decryptData.keys.openai);
                   }
+                } else {
+                  const errData = await decryptResponse.json().catch(() => ({}));
+                  if (errData?.details?.includes('DECRYPTION_FAILED')) {
+                    setIsApiKeySaved(false);
+                    showToast("Saved API keys could not be decrypted. Please re-save them in Profile settings or AI Model Manager.", "error");
+                  }
                 }
               } catch (decryptErr) {
                 console.error("Failed to decrypt keys on load:", decryptErr);
               }
             }
 
-            // Load AI Manager models from Firestore
             if (data.aiModels && Array.isArray(data.aiModels)) {
               setAiModels(data.aiModels);
-              // Set active model if none selected yet
               if (!activeAiModelId) {
                 const active = data.aiModels.find((m: AiModel) => m.isActive);
                 if (active) setActiveAiModelId(active.id);
@@ -717,18 +767,20 @@ export default function App() {
             }
           }
           
-              // Fallback to admin key if user has no key
               if (!hasUserKey) {
-                console.log("[App] User has no key, checking admin fallback...");
-                fetchKeysFromFirebase(false);
+                setEncryptedApiKey('');
+                setGeminiApiKey('');
+                setOpenaiApiKey('');
+                setIsApiKeySaved(false);
               }
             } catch (err) {
               console.error("Error fetching profile:", err);
             }
           } else {
-            // Not signed in: Check for admin fallback automatically
-            console.log("[App] Not signed in, checking admin fallback key...");
-            fetchKeysFromFirebase(false);
+            setEncryptedApiKey('');
+            setGeminiApiKey('');
+            setOpenaiApiKey('');
+            setIsApiKeySaved(false);
             setDriveAccessToken(null);
             setIsDriveConnected(false);
             setShowTermsModal(false);
@@ -1067,22 +1119,16 @@ export default function App() {
   // ============================================================================
 
   const saveAiModelsToFirestore = async (models: AiModel[]) => {
-    if (!user) return;
+    const currentUser = auth.currentUser || user;
+    if (!currentUser) return;
     setIsSavingAiModels(true);
     try {
-      const currentUser = auth.currentUser || user;
-      const idToken = currentUser ? await currentUser.getIdToken() : "";
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-      const response = await fetch('/api/ai-models', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ aiModels: models })
-      });
-      if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.error || "Failed to save AI models");
-      }
+      // Save directly via authenticated Firestore client SDK so it works both locally and in Cloud Run
+      await setDoc(doc(db, 'users', currentUser.uid), {
+        userId: currentUser.uid,
+        aiModels: models,
+        updatedAt: serverTimestamp()
+      }, { merge: true });
       setIsSavingAiModels(false);
       showToast("AI models saved to cloud", "success");
     } catch (err: any) {
@@ -1093,23 +1139,19 @@ export default function App() {
   };
 
   const deleteAiModelFromFirestore = async (id: string) => {
-    if (!user) return;
+    const currentUser = auth.currentUser || user;
+    if (!currentUser) return;
     try {
-      const currentUser = auth.currentUser || user;
-      const idToken = currentUser ? await currentUser.getIdToken() : "";
-      const headers: Record<string, string> = {};
-      if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-      const response = await fetch(`/api/ai-models/${id}`, {
-        method: 'DELETE',
-        headers
-      });
-      if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.error || "Failed to delete AI model");
-      }
-      setAiModels(prev => prev.filter(m => m.id !== id));
+      const updated = aiModels.filter(m => m.id !== id);
+      await setDoc(doc(db, 'users', currentUser.uid), {
+        userId: currentUser.uid,
+        aiModels: updated,
+        updatedAt: serverTimestamp()
+      }, { merge: true });
+      setAiModels(updated);
       if (activeAiModelId === id) {
-        setActiveAiModelId(null);
+        const nextActive = updated.find(m => m.isActive) || updated[0] || null;
+        setActiveAiModelId(nextActive ? nextActive.id : null);
       }
       showToast("AI model deleted", "success");
     } catch (err: any) {
@@ -1119,16 +1161,25 @@ export default function App() {
   };
 
   const addAiModel = () => {
-    if (!newAiModel.name || !newAiModel.provider || !newAiModel.model || !newAiModel.apiKey) {
-      showToast("Please fill in all fields", "error");
+    const trimmedName = newAiModel.name.trim();
+    const normalizedProvider = normalizeAiProvider(newAiModel.provider);
+    const trimmedModel = newAiModel.model.trim();
+    const trimmedKey = sanitizeApiKey(newAiModel.apiKey);
+
+    if (!trimmedName || !newAiModel.provider.trim() || !trimmedModel || !trimmedKey) {
+      showToast("Please fill in all fields with a valid API key", "error");
+      return;
+    }
+    if (!normalizedProvider) {
+      showToast("Unsupported provider. Please use 'gemini' or 'openai'.", "error");
       return;
     }
     const model: AiModel = {
       id: `ai_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      name: newAiModel.name,
-      provider: newAiModel.provider,
-      model: newAiModel.model,
-      apiKey: newAiModel.apiKey,
+      name: trimmedName,
+      provider: normalizedProvider,
+      model: trimmedModel,
+      apiKey: trimmedKey,
       isActive: aiModels.length === 0,
       createdAt: Date.now()
     };
@@ -1143,65 +1194,131 @@ export default function App() {
   };
 
   const updateAiModel = (id: string, updates: Partial<AiModel>) => {
-    setAiModels(prev => prev.map(m => m.id === id ? { ...m, ...updates } : m));
+    const updated = aiModels.map(m => {
+      if (m.id === id) return { ...m, ...updates };
+      return updates.isActive ? { ...m, isActive: false } : m;
+    });
+    setAiModels(updated);
     if (updates.isActive) {
-      setAiModels(prev => prev.map(m => m.id === id ? { ...m, isActive: true } : { ...m, isActive: m.id === id }));
       setActiveAiModelId(id);
     }
     setEditingAiModelId(null);
     showToast("AI model updated", "success");
-    if (user) void saveAiModelsToFirestore(aiModels.map(m => m.id === id ? { ...m, ...updates } : m));
+    if (user) void saveAiModelsToFirestore(updated);
   };
 
   const toggleActiveAiModel = (id: string) => {
-    setAiModels(prev => prev.map(m => ({ ...m, isActive: m.id === id })));
+    const updated = aiModels.map(m => ({ ...m, isActive: m.id === id }));
+    setAiModels(updated);
     setActiveAiModelId(id);
-    if (user) void saveAiModelsToFirestore(aiModels.map(m => ({ ...m, isActive: m.id === id })));
+    if (user) void saveAiModelsToFirestore(updated);
   };
 
-  const handleSaveProfile = async () => {
-    if (!user) {
+  const handleCleanupFirebaseKeys = async (includeAiModels = true) => {
+    const currentUser = auth.currentUser || user;
+    if (!currentUser) {
       showToast("Please login first.", "error");
       return;
     }
-    if (!resumeText) {
-      showToast("Please provide your master resume.", "error");
+
+    setIsSavingProfile(true);
+    try {
+      const payload: Record<string, any> = {
+        userId: currentUser.uid,
+        encryptedApiKey: '',
+        updatedAt: serverTimestamp(),
+      };
+      if (includeAiModels) {
+        payload.aiModels = [];
+      }
+
+      await setDoc(doc(db, 'users', currentUser.uid), payload, { merge: true }).catch(err =>
+        handleFirestoreError(err, OperationType.WRITE, 'users/' + currentUser.uid)
+      );
+
+      setGeminiApiKey('');
+      setOpenaiApiKey('');
+      setEncryptedApiKey('');
+      setIsApiKeySaved(false);
+      if (includeAiModels) {
+        setAiModels([]);
+        setActiveAiModelId(null);
+      }
+      setEngineConfig(prev => ({
+        ...prev,
+        gemini: { ...prev.gemini, apiKey: '' },
+        openai: { ...prev.openai, apiKey: '' },
+      }));
+
+      showToast(
+        includeAiModels
+          ? "Old Firebase API keys & AI Manager keys cleaned up. Enter your new Paid API key below."
+          : "Saved Firebase API keys cleared.",
+        "success"
+      );
+    } catch (err) {
+      console.error("Error cleaning up Firebase keys:", err);
+      showToast("Failed to clean up Firebase keys.", "error");
+    } finally {
+      setIsSavingProfile(false);
+    }
+  };
+
+  const handleSaveProfile = async () => {
+    const currentUser = auth.currentUser || user;
+    if (!currentUser) {
+      showToast("Please login first.", "error");
       return;
     }
 
     setIsSavingProfile(true);
     try {
       let finalEncryptedKey = encryptedApiKey;
+      let updatedAiModels = aiModels;
 
-      // If the user entered a new API key (not the placeholder)
-      if ((openaiApiKey && openaiApiKey !== '') || (geminiApiKey && geminiApiKey !== '')) {
+      const cleanOpenai = sanitizeApiKey(openaiApiKey);
+      const cleanGemini = sanitizeApiKey(geminiApiKey);
+      if (cleanOpenai || cleanGemini) {
         const keysToEncrypt = JSON.stringify({
-          gemini: geminiApiKey !== '' ? geminiApiKey : '',
-          openai: openaiApiKey !== '' ? openaiApiKey : ''
+          gemini: cleanGemini,
+          openai: cleanOpenai
         });
 
         const response = await fetch('/api/encrypt-key', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ 
-            apiKey: keysToEncrypt,
-            existingEncryptedKey: encryptedApiKey
+          body: JSON.stringify({
+            apiKey: keysToEncrypt
           })
         });
         if (!response.ok) throw new Error("Failed to encrypt API keys");
         const data = await response.json();
         finalEncryptedKey = data.encryptedKey;
         setEncryptedApiKey(finalEncryptedKey);
-        if (openaiApiKey) setOpenaiApiKey('');
-        if (geminiApiKey) setGeminiApiKey('');
+        setGeminiApiKey(cleanGemini);
+        setOpenaiApiKey(cleanOpenai);
         setIsApiKeySaved(true);
+
+        // Keep any existing AI Manager models synced with the newly saved key so an older Free key doesn't override it
+        if (aiModels.length > 0) {
+          updatedAiModels = aiModels.map(m => {
+            const prov = normalizeAiProvider(m.provider);
+            if (prov === 'gemini' && cleanGemini) return { ...m, apiKey: cleanGemini };
+            if (prov === 'openai' && cleanOpenai) return { ...m, apiKey: cleanOpenai };
+            return m;
+          });
+          setAiModels(updatedAiModels);
+        }
+      } else {
+        finalEncryptedKey = '';
+        setEncryptedApiKey('');
+        setIsApiKeySaved(false);
       }
 
-      await setDoc(doc(db, 'users', user.uid), {
-        userId: user.uid,
+      const profileUpdate: Record<string, any> = {
+        userId: currentUser.uid,
         encryptedApiKey: finalEncryptedKey,
-        aiModels,
-        masterResumes: masterResumes,
+        aiModels: updatedAiModels,
         customPrompt: customPrompt,
         bulletRules,
         followLinkedInTrends,
@@ -1213,12 +1330,24 @@ export default function App() {
           isDriveConnected: !!driveAccessToken || isDriveConnected
         },
         updatedAt: serverTimestamp()
-      }, { merge: true }).catch(err => handleFirestoreError(err, OperationType.WRITE, 'users/' + user.uid));
+      };
+      if (resumeText) {
+        profileUpdate.masterResumes = masterResumes;
+      }
 
-      showToast("Successfully get api and inserted in system", "success");
+      await setDoc(doc(db, 'users', currentUser.uid), profileUpdate, { merge: true }).catch(err =>
+        handleFirestoreError(err, OperationType.WRITE, 'users/' + currentUser.uid)
+      );
+
+      showToast(
+        cleanGemini || cleanOpenai
+          ? "New API keys encrypted and updated on Firebase."
+          : "Profile settings saved to Firebase.",
+        "success"
+      );
     } catch (err) {
       console.error("Error saving profile:", err);
-      showToast("Failed to save profile.", "error");
+      showToast("Failed to save API settings to Firebase.", "error");
     } finally {
       setIsSavingProfile(false);
     }
@@ -1501,12 +1630,12 @@ export default function App() {
   
   const [engineConfig, setEngineConfig] = useState<Record<string, any>>({
     gemini: { 
-      model: 'gemini-3.6-flash', 
-      apiKey: (typeof process !== 'undefined' ? process.env.GEMINI_API_KEY : '') || '' 
+      model: DEFAULT_GEMINI_MODEL, 
+      apiKey: sanitizeApiKey(typeof process !== 'undefined' ? process.env.GEMINI_API_KEY : '') 
     },
     openai: { 
       model: 'gpt-4o', 
-      apiKey: (typeof process !== 'undefined' ? process.env.OPENAI_API_KEY : '') || '' 
+      apiKey: sanitizeApiKey(typeof process !== 'undefined' ? process.env.OPENAI_API_KEY : '') 
     },
     production: { model: 'auto', apiKey: '' }
   });
@@ -1889,9 +2018,15 @@ export default function App() {
       if (docSnap.exists()) {
         const data = docSnap.data();
         if (data.masterResumes && Array.isArray(data.masterResumes)) {
-          setMasterResumes(data.masterResumes);
-          localStorage.setItem('masterResumes', JSON.stringify(data.masterResumes));
-          showToast(`Successfully synced ${data.masterResumes.length} resumes from cloud`, "success");
+          const { resumes: reconciledResumes, changed } = reconcileBundledEducation(data.masterResumes, defaultMasterResume);
+          setMasterResumes(reconciledResumes);
+          localStorage.setItem('masterResumes', JSON.stringify(reconciledResumes));
+          const activeMaster = reconciledResumes.find((r: MasterResume) => r.id === selectedResumeId) || reconciledResumes.find((r: MasterResume) => r.isActive) || reconciledResumes[0];
+          if (changed && activeMaster?.data) {
+            setResumeText(JSON.stringify(activeMaster.data, null, 2));
+            await setDoc(docRef, { masterResumes: reconciledResumes, updatedAt: serverTimestamp() }, { merge: true });
+          }
+          showToast(`Successfully synced ${reconciledResumes.length} resumes from cloud`, "success");
         } else {
           showToast("No resumes found in cloud", "info");
         }
@@ -2381,21 +2516,43 @@ export default function App() {
     );
   };
 
+  const getActiveAiModel = () => {
+    return aiModels.find(m => m.id === activeAiModelId) || aiModels.find(m => m.isActive) || null;
+  };
+
   const getRouterConfig = (): RouterConfig => {
     // If an AI Manager model is active, use its config to override the engine
-    const activeAiModel = aiModels.find(m => m.id === activeAiModelId);
-    
+    const activeAiModel = getActiveAiModel();
+    const activeProvider = normalizeAiProvider(activeAiModel?.provider);
+    const activeKey = sanitizeApiKey(activeAiModel?.apiKey);
+    const encryptedFallback = typeof encryptedApiKey === 'string' && encryptedApiKey.includes(':') ? encryptedApiKey : '';
+
+    const effectiveMode =
+      !selectedEngine.startsWith('hybrid') && activeProvider
+        ? activeProvider
+        : selectedEngine;
+
     return {
-      mode: selectedEngine as any,
+      mode: effectiveMode as any,
       geminiConfig: {
         engine: 'gemini',
-        model: activeAiModel?.provider === 'gemini' ? activeAiModel.model : engineConfig.gemini.model,
-        apiKey: activeAiModel?.provider === 'gemini' ? activeAiModel.apiKey : (geminiApiKey || (typeof encryptedApiKey === 'string' && encryptedApiKey.includes(':') ? encryptedApiKey : '') || engineConfig.gemini.apiKey)
+        model: activeProvider === 'gemini' && activeAiModel?.model ? activeAiModel.model : engineConfig.gemini.model,
+        apiKey:
+          (activeProvider === 'gemini' && activeKey) ||
+          sanitizeApiKey(geminiApiKey) ||
+          encryptedFallback ||
+          sanitizeApiKey(engineConfig.gemini.apiKey),
+        ...(activeProvider === 'gemini' || engineConfig.gemini.model ? { preserveModel: true } : {}),
       },
       openaiConfig: {
         engine: 'openai',
-        model: activeAiModel?.provider === 'openai' ? activeAiModel.model : engineConfig.openai.model,
-        apiKey: activeAiModel?.provider === 'openai' ? activeAiModel.apiKey : (openaiApiKey || (typeof encryptedApiKey === 'string' && encryptedApiKey.includes(':') ? encryptedApiKey : '') || engineConfig.openai.apiKey)
+        model: activeProvider === 'openai' && activeAiModel?.model ? activeAiModel.model : engineConfig.openai.model,
+        apiKey:
+          (activeProvider === 'openai' && activeKey) ||
+          sanitizeApiKey(openaiApiKey) ||
+          encryptedFallback ||
+          sanitizeApiKey(engineConfig.openai.apiKey),
+        ...(activeProvider === 'openai' || engineConfig.openai.model ? { preserveModel: true } : {}),
       }
     };
   };
@@ -2569,27 +2726,27 @@ export default function App() {
     setOptimizationStatus("Initializing Nexus Pipeline...");
     
     const routerConfig = getRouterConfig();
-    
-    // STRICT CHECK: Ensure at least one API key is present for the selected engine
-    const geminiKeyToUse = geminiApiKey || (typeof encryptedApiKey === 'string' && encryptedApiKey.includes(':') ? encryptedApiKey : '') || engineConfig.gemini.apiKey;
-    const openaiKeyToUse = openaiApiKey || (typeof encryptedApiKey === 'string' && encryptedApiKey.includes(':') ? encryptedApiKey : '') || engineConfig.openai.apiKey;
+    const activeAiModel = getActiveAiModel();
+    const activeProvider = normalizeAiProvider(activeAiModel?.provider);
 
-    // Additional check: if they are still only encrypted strings, we can't really "use" them reliably on the frontend 
-    // but the backend might handle them. However, we should warn if no key was actually decrypted and no fallback exists.
-    
-    // Final check for missing API keys with the specific requested message
-    const isGeminiNeeded = selectedEngine === 'gemini' || selectedEngine === 'hybrid-gemini';
-    const isOpenAINeeded = selectedEngine === 'openai' || selectedEngine === 'hybrid-openai';
-    
-    const hasGKey = !!geminiApiKey || (!!encryptedApiKey && encryptedApiKey.includes(':'));
-    const hasOKey = !!openaiApiKey || (!!encryptedApiKey && encryptedApiKey.includes(':'));
+    // STRICT CHECK: Ensure at least one API key is present for the selected engine / active AI model
+    const effectiveMode = routerConfig.mode;
+    const isGeminiNeeded = effectiveMode === 'gemini' || selectedEngine === 'hybrid-gemini';
+    const isOpenAINeeded = effectiveMode === 'openai' || selectedEngine === 'hybrid-openai';
 
+    const hasGKey = Boolean(sanitizeApiKey(routerConfig.geminiConfig.apiKey));
+    const hasOKey = Boolean(sanitizeApiKey(routerConfig.openaiConfig.apiKey));
+
+    if (activeAiModel && !activeProvider) {
+      setError(`Unsupported AI Manager provider "${activeAiModel.provider}". Please use 'gemini' or 'openai'.`);
+      return;
+    }
     if (isGeminiNeeded && !hasGKey) {
-      setError("At least 1 API key needed. Please insert your Gemini API key.");
+      setError("At least 1 API key needed. Please insert your Gemini API key in Profile Settings or AI Model Manager.");
       return;
     }
     if (isOpenAINeeded && !hasOKey) {
-      setError("At least 1 API key needed. Please insert your OpenAI API key.");
+      setError("At least 1 API key needed. Please insert your OpenAI API key in Profile Settings or AI Model Manager.");
       return;
     }
     if (!hasGKey && !hasOKey) {
@@ -2678,6 +2835,7 @@ export default function App() {
 
     const controller = new AbortController();
     setAbortController(controller);
+    let optimizationSucceeded = false;
     
     // Callers such as "Add Missing Skills" hand us the updated resume directly.
     // They call setResumeText() immediately before invoking us, but that state
@@ -2760,14 +2918,16 @@ export default function App() {
       }
       const finalTargetRole = targetRole || "Professional Candidate";
       let finalMode = mode;
-      try {
-        const isPC = await autoSelectPlayerCoachRole(optimizationJobDescription, getRouterConfig());
-        if (isPC) {
-          console.log("[Nexus AI] Auto-detected Player-Coach role based on JD.");
-          finalMode = 'Player-Coach';
+      if (mode === 'automatic') {
+        try {
+          const isPC = await autoSelectPlayerCoachRole(optimizationJobDescription, getRouterConfig());
+          if (isPC) {
+            console.log("[Nexus AI] Auto-detected Player-Coach role based on JD.");
+            finalMode = 'Player-Coach';
+          }
+        } catch (err) {
+          console.warn("[Nexus AI] Auto-detection of Player-Coach failed, using user selection:", err);
         }
-      } catch (err) {
-        console.warn("[Nexus AI] Auto-detection of Player-Coach failed, using user selection:", err);
       }
       
       const routerConfig = getRouterConfig();
@@ -2783,33 +2943,36 @@ export default function App() {
       );
       setOptimizationStatus(`Optimizing for: \n${allAudienceLabels.join(', ')}`);
 
-      // Run all audience optimizations in parallel
-      const optimizationPromises = currentAudiences.map(async (audienceId, index) => {
-        const audienceLabel = audienceId === 'custom' 
-          ? (customAudience || 'Custom Persona') 
+      // Run audience optimizations sequentially so Free-Tier RPM/concurrency limits aren't burst into 503/429 spikes
+      const optimizationResults: OptimizationResult[] = [];
+      for (let index = 0; index < currentAudiences.length; index++) {
+        if (controller.signal.aborted) break;
+
+        const audienceId = currentAudiences[index];
+        const audienceLabel = audienceId === 'custom'
+          ? (customAudience || 'Custom Persona')
           : (AUDIENCES.find(a => a.id === audienceId)?.label || audienceId);
-        
-        // Progress reporting for hybrid mode (only set by first one to prevent overlap)
-        if (selectedEngine.includes('hybrid') && index === 0) {
-          setTimeout(() => {
-            if (isOptimizing) setOptimizationStatus(`Step 2: Internal Logic & Content Trimming for ${allAudienceLabels.length} audiences...`);
-          }, 4000);
-          setTimeout(() => {
-            if (isOptimizing) setOptimizationStatus(`Step 3: Final Synthesis with ${selectedEngine.includes('openai') ? 'OpenAI' : 'Gemini 3.1 Pro'}...`);
-          }, 8000);
-        }
-        
+
+        setOptimizationStatus(
+          selectedEngine.includes('hybrid')
+            ? `Optimizing (${index + 1}/${totalAudiences}): ${audienceLabel} via ${selectedEngine.includes('openai') ? routerConfig.openaiConfig.model : routerConfig.geminiConfig.model}...`
+            : `Optimizing (${index + 1}/${totalAudiences}): ${audienceLabel} (${routerConfig.mode === 'openai' ? routerConfig.openaiConfig.model : routerConfig.geminiConfig.model})...`
+        );
+
+        const { text: reconciledFinalResume } = reconcileBundledEducationText(finalResumeText, defaultMasterResume);
+        finalResumeText = reconciledFinalResume;
+
         const data = await optimizeResume(
-          finalResumeText, 
+          finalResumeText,
           optimizationJobDescription,
-          finalTargetRole, 
-          finalMode, 
-          audienceLabel, 
-          routerConfig, 
-          linkedInUrl, 
-          linkedInPdfText, 
-          jobUrl, 
-          fastMode, 
+          finalTargetRole,
+          finalMode,
+          audienceLabel,
+          routerConfig,
+          linkedInUrl,
+          linkedInPdfText,
+          jobUrl,
+          fastMode,
           recruiterSimulationMode,
           customPrompt,
           selectedEngine.includes('hybrid') ? selectedEngine : undefined,
@@ -2824,13 +2987,12 @@ export default function App() {
             companyName,
           }
         );
-        
+
         completedAudiences++;
         setOptimizationProgress(Math.min(95, (completedAudiences / currentAudiences.length) * 100));
-        
+
         // Update token usage
         if (data._engine === 'hybrid-v2') {
-          // Handle V2 Pipeline (OpenAI + Gemini)
           if (data._usage) {
             const openaiInput = data._usage.promptTokenCount || 0;
             const openaiOutput = data._usage.candidatesTokenCount || 0;
@@ -2856,11 +3018,10 @@ export default function App() {
             syncTokenUsage('gemini', geminiInput, geminiOutput);
           }
         } else if (data._usage && data._engine) {
-          // Handle Legacy Pipeline
           const engine = data._engine === 'gemini' ? 'gemini' : 'openai';
           const inputDelta = data._usage!.promptTokenCount || 0;
           const outputDelta = data._usage!.candidatesTokenCount || 0;
-          
+
           setTokenUsage(prev => ({
             ...prev,
             [engine]: {
@@ -2868,38 +3029,37 @@ export default function App() {
               output: (prev[engine].output || 0) + outputDelta
             }
           }));
-          
+
           syncTokenUsage(engine, inputDelta, outputDelta);
         }
 
-        // Update results
+        // Update results incrementally
         setResults(prev => {
-          const newResults = { 
-            ...prev, 
-            [audienceId]: { 
-              ...data, 
-              _engine: selectedEngine, 
-              _model: engineConfig[selectedEngine]?.model || (selectedEngine.includes('openai') ? engineConfig.openai.model : engineConfig.gemini.model)
+          const newResults = {
+            ...prev,
+            [audienceId]: {
+              ...data,
+              _engine: selectedEngine,
+              _model: data._model || (selectedEngine.includes('openai') ? routerConfig.openaiConfig.model : routerConfig.geminiConfig.model)
             } as any
           };
-          
+
           if (!activeAudience) {
             setActiveAudience(audienceId);
           }
-          
+
           return newResults;
         });
 
-        return data;
-      });
-
-      const optimizationResults = await Promise.all(optimizationPromises);
+        optimizationResults.push(data);
+      }
       // Unset when there was no JD text to score against; Firestore rejects undefined fields.
       const matchScore = optimizationResults[0]?.match_score;
       const scoreField = typeof matchScore === 'number' ? { score: matchScore } : {};
       
       // Save version immediately after optimization
       saveResumeVersion(`Optimized - ${companyName} - ${new Date().toLocaleString()}`);
+      optimizationSucceeded = optimizationResults.length > 0;
 
       // Sync to Job Tracker (Firestore)
       if (user) {
@@ -2947,7 +3107,7 @@ export default function App() {
         console.log('Optimization aborted');
       } else {
         console.error(err);
-        const errorMessage = err.message || 'Failed to optimize resume. Please try again.';
+        const errorMessage = formatAiErrorMessage(err);
         if (errorMessage.includes('DECRYPTION_FAILED')) {
           setError('Your session or encryption key has changed. Please go to the Profile tab and re-save your API keys.');
           showToast('Your session or encryption key has changed. Please go to the Profile tab and re-save your API keys.', 'error');
@@ -2961,9 +3121,13 @@ export default function App() {
         clearInterval(progressIntervalRef.current);
         progressIntervalRef.current = null;
       }
-      setOptimizationProgress(100);
-      setShowOptimizeSuccess(true);
-      setTimeout(() => setShowOptimizeSuccess(false), 5000);
+      if (optimizationSucceeded) {
+        setOptimizationProgress(100);
+        setShowOptimizeSuccess(true);
+        setTimeout(() => setShowOptimizeSuccess(false), 5000);
+      } else {
+        setOptimizationProgress(0);
+      }
       setIsOptimizing(false);
       setAbortController(null);
 
@@ -3539,14 +3703,20 @@ export default function App() {
                 </nav>
               </div>
               <div className="flex items-center gap-1 sm:gap-2 md:gap-4 shrink-0">
+                  {(() => {
+                    const activeAi = getActiveAiModel();
+                    const activeProv = normalizeAiProvider(activeAi?.provider);
+                    const hasGeminiReady = Boolean(sanitizeApiKey(geminiApiKey)) || (activeProv === 'gemini' && Boolean(sanitizeApiKey(activeAi?.apiKey)));
+                    const hasOpenaiReady = Boolean(sanitizeApiKey(openaiApiKey)) || (activeProv === 'openai' && Boolean(sanitizeApiKey(activeAi?.apiKey)));
+                    return (
                   <div className="flex items-center gap-1.5 sm:gap-3 px-2 sm:px-3 py-1 sm:py-1.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/5 dark:border-white/10 shrink-0">
-                    <div className="flex items-center gap-1 sm:gap-1.5" title={geminiApiKey ? "Gemini Ready" : encryptedApiKey ? "Gemini Encrypted" : "Gemini Missing"}>
-                      <div className={`w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full ${geminiApiKey ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]' : encryptedApiKey ? 'bg-amber-500' : 'bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.5)]'}`} />
+                    <div className="flex items-center gap-1 sm:gap-1.5" title={hasGeminiReady ? "Gemini Ready" : encryptedApiKey ? "Gemini Encrypted" : "Gemini Missing"}>
+                      <div className={`w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full ${hasGeminiReady ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]' : encryptedApiKey ? 'bg-amber-500' : 'bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.5)]'}`} />
                       <span className="text-[8px] sm:text-[10px] font-bold uppercase tracking-widest opacity-60 hidden xs:inline">Gemini</span>
                     </div>
                     <div className="w-px h-3 bg-black/10 dark:bg-white/10" />
-                    <div className="flex items-center gap-1 sm:gap-1.5" title={openaiApiKey ? "OpenAI Ready" : encryptedApiKey ? "OpenAI Encrypted" : "OpenAI Missing"}>
-                      <div className={`w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full ${openaiApiKey ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]' : encryptedApiKey ? 'bg-amber-500' : 'bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.5)]'}`} />
+                    <div className="flex items-center gap-1 sm:gap-1.5" title={hasOpenaiReady ? "OpenAI Ready" : encryptedApiKey ? "OpenAI Encrypted" : "OpenAI Missing"}>
+                      <div className={`w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full ${hasOpenaiReady ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]' : encryptedApiKey ? 'bg-amber-500' : 'bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.5)]'}`} />
                       <span className="text-[8px] sm:text-[10px] font-bold uppercase tracking-widest opacity-60 hidden xs:inline">OpenAI</span>
                     </div>
                     <button 
@@ -3558,6 +3728,8 @@ export default function App() {
                       <RefreshCw className="w-2.5 h-2.5 sm:w-3 sm:h-3" />
                     </button>
                   </div>
+                    );
+                  })()}
                   <button
                     onClick={() => isOptimizing ? handleStop() : handleOptimize()}
                     className={`relative overflow-hidden flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-bold text-[10px] sm:text-xs uppercase tracking-widest transition-all ${
@@ -3686,7 +3858,13 @@ export default function App() {
                   <span className={`hidden sm:inline-block text-[10px] font-mono uppercase tracking-widest opacity-60 px-2 py-1 rounded bg-white/5 border border-white/10`}>V-3.0.0</span>
                   <div className={`hidden lg:flex items-center gap-1.5 px-3 py-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 text-[10px] font-bold text-emerald-500 animate-pulse`}>
                       <Cpu className="w-3 h-3" />
-                      <span>{engineConfig.gemini.model === 'gemini-3.1-pro-preview' ? 'GEMINI 3.1 PRO (MULTI-FALLBACK)' : 'GEMINI 3.5 FLASH (MULTI-FALLBACK)'}</span>
+                      <span>
+                        {engineConfig.gemini.model === 'gemini-4-carbon'
+                          ? 'GEMINI 4 CARBON (MULTI-FALLBACK)'
+                          : engineConfig.gemini.model === 'gemini-4-neon'
+                            ? 'GEMINI 4 NEON (MULTI-FALLBACK)'
+                            : 'GEMINI 4 HYDROGEN (MULTI-FALLBACK)'}
+                      </span>
                   </div>
                   <Link to="/profile" className={`flex items-center justify-center w-7 h-7 sm:w-8 sm:h-8 rounded-full border transition-colors ${isDarkMode ? 'border-white/20 hover:border-emerald-500/50 bg-neutral-900' : 'border-black/10 hover:border-emerald-500/50 bg-white'}`}>
                     {user ? (
@@ -4374,10 +4552,9 @@ export default function App() {
                                     >
                                       {selectedEngine === 'gemini' && (
                                         <>
-                                          <option value="gemini-3.1-pro-preview">Gemini 3.1 Pro</option>
-                                          <option value="gemini-3.6-flash">Gemini 3.6 Flash</option>
-                                          <option value="gemini-3.5-flash">Gemini 3.5 Flash</option>
-                                          <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite</option>
+                                          <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Fastest Default)</option>
+                                          <option value="gemini-4-neon">Gemini 4 Neon</option>
+                                          <option value="gemini-4-carbon">Gemini 4 Carbon</option>
                                         </>
                                       )}
                                       {selectedEngine === 'openai' && (
@@ -4838,9 +5015,9 @@ export default function App() {
                                   {selectedEngine.includes('hybrid') ? 'Hybrid Mode' : `Active Engine: ${engineConfig.gemini.model}`}
                                   <br />
                                   <span className="opacity-40 text-[7px]">
-                                    {engineConfig.gemini.model === 'gemini-3.1-pro-preview' && 'Fallback Chain: 3.5 Flash → 3.1 Flash Lite'}
-                                    {engineConfig.gemini.model === 'gemini-3.5-flash' && 'Fallback Chain: 3.1 Flash Lite'}
-                                    {engineConfig.gemini.model === 'gemini-3.1-flash-lite' && 'Fallback Chain: 3.5 Flash'}
+                                    {engineConfig.gemini.model === 'gemini-4-neon' && 'Fallback: 4 Hydrogen → 4 Carbon → 3.6 Flash → 3.1 Lite'}
+                                    {engineConfig.gemini.model === 'gemini-4-carbon' && 'Fallback: 4 Hydrogen → 4 Neon → 3.6 Flash → 3.1 Lite'}
+                                    {engineConfig.gemini.model !== 'gemini-4-neon' && engineConfig.gemini.model !== 'gemini-4-carbon' && 'Fallback: 4 Neon → 4 Carbon → 3.6 Flash → 3.1 Lite'}
                                   </span>
                                 </span>
                               </div>
@@ -5020,15 +5197,29 @@ export default function App() {
                     
                     {user ? (
                       <div className="space-y-4">
-                        <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/20">
-                          <p className="text-sm font-medium">Logged in as: {user.email}</p>
+                        <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/20 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                          <div>
+                            <p className="text-sm font-medium">Logged in as: {user.email}</p>
+                            <p className="text-[10px] opacity-70 mt-0.5 font-mono">
+                              Firebase Gemini Key: {geminiApiKey ? `${geminiApiKey.slice(0, 6)}...${geminiApiKey.slice(-4)}` : encryptedApiKey ? 'Encrypted in Firestore' : 'Not Configured'}
+                              {' • '}
+                              OpenAI: {openaiApiKey ? `${openaiApiKey.slice(0, 5)}...${openaiApiKey.slice(-4)}` : 'Not Configured'}
+                            </p>
+                          </div>
+                          <button
+                            onClick={() => fetchKeysFromFirebase(true)}
+                            disabled={isFetchingKeys}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-500/20 text-emerald-500 hover:bg-emerald-500/30 text-[10px] font-bold uppercase tracking-wider shrink-0"
+                          >
+                            {isFetchingKeys ? 'Refreshing...' : 'Refresh from Firebase'}
+                          </button>
                         </div>
 
                         <div>
-                          <label className="block text-[10px] font-bold uppercase tracking-widest mb-2 opacity-50">Gemini API Key</label>
+                          <label className="block text-[10px] font-bold uppercase tracking-widest mb-2 opacity-50">Gemini API Key (Saved Encrypted on Firebase)</label>
                           <input 
                             type="password"
-                            placeholder="Enter your Gemini API Key (Optional)"
+                            placeholder="Paste your new Paid Gemini API Key (AIza...)"
                             value={geminiApiKey}
                             onChange={(e) => {
                               setGeminiApiKey(e.target.value);
@@ -5038,11 +5229,11 @@ export default function App() {
                               isDarkMode ? 'bg-white/5 border-white/10 text-white' : 'bg-[#F9F9F9] border-black/5 text-black'
                             }`}
                           />
-                          <p className="mt-1 text-[9px] opacity-40 italic">Note: If left empty, the system-wide Gemini key will be used.</p>
+                          <p className="mt-1 text-[9px] opacity-50 italic">Updating here replaces your Firebase key and updates matching active AI Manager models.</p>
                         </div>
 
                         <div>
-                          <label className="block text-[10px] font-bold uppercase tracking-widest mb-2 opacity-50">OpenAI API Key</label>
+                          <label className="block text-[10px] font-bold uppercase tracking-widest mb-2 opacity-50">OpenAI API Key (Optional)</label>
                           <input 
                             type="password"
                             placeholder="Enter your OpenAI API Key (Optional)"
@@ -5057,17 +5248,35 @@ export default function App() {
                           />
                         </div>
 
-                        <button
-                          onClick={handleSaveProfile}
-                          disabled={isSavingProfile}
-                          className={`w-full py-3 rounded-xl font-bold transition-all flex items-center justify-center gap-2 ${
-                            isSavingProfile
-                               ? 'bg-gray-400 text-white cursor-not-allowed'
-                               : 'bg-emerald-500 hover:bg-emerald-600 text-white shadow-lg shadow-emerald-500/20'
-                          }`}
-                        >
-                          {isSavingProfile ? 'Saving...' : 'Save API Settings'}
-                        </button>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <button
+                            onClick={handleSaveProfile}
+                            disabled={isSavingProfile}
+                            className={`w-full py-3 rounded-xl font-bold transition-all flex items-center justify-center gap-2 ${
+                              isSavingProfile
+                                ? 'bg-gray-400 text-white cursor-not-allowed'
+                                : 'bg-emerald-500 hover:bg-emerald-600 text-white shadow-lg shadow-emerald-500/20'
+                            }`}
+                          >
+                            {isSavingProfile ? 'Updating...' : 'Update Keys on Firebase'}
+                          </button>
+                          <button
+                            onClick={() => {
+                              setConfirmDialog({
+                                message: "Clean up all old API keys and AI Manager models from your Firebase profile? You can then save your new Paid API key.",
+                                onConfirm: () => {
+                                  setConfirmDialog(null);
+                                  void handleCleanupFirebaseKeys(true);
+                                },
+                                onCancel: () => setConfirmDialog(null)
+                              });
+                            }}
+                            disabled={isSavingProfile}
+                            className="w-full py-3 rounded-xl font-bold transition-all flex items-center justify-center gap-2 bg-amber-500/15 hover:bg-amber-500/25 text-amber-500 border border-amber-500/30"
+                          >
+                            Clean Up Old Firebase Keys
+                          </button>
+                        </div>
 
                         <div className="mt-8 pt-8 border-t border-white/10">
                           <label className="block text-[10px] font-bold uppercase tracking-widest mb-2 opacity-50">Master Resume Source</label>
@@ -5100,8 +5309,18 @@ export default function App() {
 
                           <button
                               onClick={() => {
-                                  setResumeText(JSON.stringify(defaultMasterResume, null, 2));
-                                  showToast("Master resume reloaded from local file", "info");
+                                  const reloadedText = JSON.stringify(defaultMasterResume, null, 2);
+                                  setResumeText(reloadedText);
+                                  setMasterResumes(prev => {
+                                    const updated = prev.map(r =>
+                                      r.id === selectedResumeId || r.id === 'default'
+                                        ? { ...r, data: defaultMasterResume as any }
+                                        : r
+                                    );
+                                    localStorage.setItem('masterResumes', JSON.stringify(updated));
+                                    return updated;
+                                  });
+                                  showToast("Master resume reloaded from local file (Sem 6)", "info");
                               }}
                               className="w-full py-2 mb-4 rounded-xl bg-blue-500/10 text-blue-500 hover:bg-blue-500/20 text-xs font-bold uppercase tracking-widest"
                           >
@@ -5161,7 +5380,7 @@ export default function App() {
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
                                   <input
                                     type="text"
-                                    placeholder="Display Name (e.g. Gemini 3.6 Flash)"
+                                    placeholder="Display Name (e.g. Gemini 4 Hydrogen)"
                                     value={newAiModel.name}
                                     onChange={(e) => setNewAiModel({ ...newAiModel, name: e.target.value })}
                                     className={`w-full px-3 py-2 text-xs border rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/20 transition-all ${
@@ -5170,7 +5389,7 @@ export default function App() {
                                   />
                                   <input
                                     type="text"
-                                    placeholder="Provider (e.g. gemini, openai, anthropic)"
+                                    placeholder="Provider (gemini or openai)"
                                     value={newAiModel.provider}
                                     onChange={(e) => setNewAiModel({ ...newAiModel, provider: e.target.value })}
                                     className={`w-full px-3 py-2 text-xs border rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/20 transition-all ${
@@ -5179,7 +5398,7 @@ export default function App() {
                                   />
                                   <input
                                     type="text"
-                                    placeholder="Model ID (e.g. gemini-3.6-flash)"
+                                    placeholder="Model ID (e.g. gemini-4-hydrogen)"
                                     value={newAiModel.model}
                                     onChange={(e) => setNewAiModel({ ...newAiModel, model: e.target.value })}
                                     className={`w-full px-3 py-2 text-xs border rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/20 transition-all ${
@@ -5282,26 +5501,17 @@ export default function App() {
                       <button
                         onClick={() => {
                           setConfirmDialog({
-                            message: "Are you sure you want to clear your saved API keys?",
-                            onConfirm: async () => {
-                              if (!user) return;
+                            message: "Are you sure you want to clear all saved API keys (including AI Manager models) from Firebase?",
+                            onConfirm: () => {
                               setConfirmDialog(null);
-                              setOpenaiApiKey('');
-                              setEncryptedApiKey('');
-                              setIsApiKeySaved(false);
-                              // Also update Firestore
-                              await setDoc(doc(db, 'users', user.uid), {
-                                userId: user.uid,
-                                encryptedApiKey: ''
-                              }, { merge: true });
-                              showToast("API keys cleared.", "success");
+                              void handleCleanupFirebaseKeys(true);
                             },
                             onCancel: () => setConfirmDialog(null)
                           });
                         }}
                         className="w-full py-3 rounded-xl font-bold transition-all flex items-center justify-center gap-2 bg-red-500 hover:bg-red-600 text-white shadow-lg shadow-red-500/20"
                       >
-                        Clear Saved API Keys
+                        Clear All Saved Firebase Keys
                       </button>
                       </div>
                     ) : (

@@ -4,6 +4,13 @@ import OpenAI from "openai";
 import { pipelineCache } from './cacheUtility';
 import { planBulletBudgets } from "../src/lib/bulletBudget";
 import type { BudgetOptions } from "../src/lib/bulletBudget";
+import {
+  DEFAULT_GEMINI_LITE_MODEL,
+  getGeminiFallbackChain,
+  isAuthKeyError,
+  sanitizeApiKey,
+  shouldFallbackModel,
+} from "../src/lib/aiConfig";
 
 /**
  * Token Optimization Strategy
@@ -73,7 +80,13 @@ export async function extractRelevantResumeData(resumeText: string, geminiApiKey
     }
   }
 
-  const genAI = new GoogleGenAI(geminiApiKey ? { apiKey: geminiApiKey } : {});
+  const cleanGeminiKey = sanitizeApiKey(geminiApiKey);
+  if (!cleanGeminiKey) {
+    console.warn("[Nexus AI] Stage 1: No valid Gemini API key available for extraction.");
+    return { data: null, usage: null };
+  }
+
+  const genAI = new GoogleGenAI({ apiKey: cleanGeminiKey });
   const trimmedResume = trimInput(resumeText, 15000);
 
   const prompt = `
@@ -97,7 +110,7 @@ export async function extractRelevantResumeData(resumeText: string, geminiApiKey
         { "title": "Project Name", "description": "Full Description" }
       ],
       "education": [
-        { "degree": "e.g. B.Tech in Computer Science", "institution": "e.g. Stanford University", "semester": "e.g. 5, only if the source states it", "expected_completion": "e.g. 2018" },
+        { "degree": "e.g. B.Tech in Computer Science", "institution": "e.g. Stanford University", "semester": "only if the source states it", "expected_completion": "e.g. 2018" },
         "Or just string representing school and degree"
       ],
       "certifications": [
@@ -116,32 +129,15 @@ export async function extractRelevantResumeData(resumeText: string, geminiApiKey
     ${trimmedResume}
   `;
 
-  // Stage 1: Extraction
-  let primaryModel = "gemini-3.1-flash-lite"; // Swapped to lite as primary to avoid 3.5-flash quota issues
-  let fallbackModel = "gemini-3.5-flash"; 
+  // Stage 1: Extraction with fallback across quota/503/model-unavailable errors
+  const modelChain = getGeminiFallbackChain(DEFAULT_GEMINI_LITE_MODEL);
 
   try {
-    try {
-      console.log(`[Nexus AI] Stage 1: Extraction. Attempting with ${primaryModel}...`);
-      const response = await genAI.models.generateContent({
-        model: primaryModel,
-        contents: prompt,
-        config: { responseMimeType: "application/json" }
-      });
-      const text = response.text || "";
-      const jsonMatch = text.match(/\{[\s\S]*\}/);
-      const parsed = jsonMatch ? JSON.parse(jsonMatch[0]) : null;
-      
-      if (parsed) {
-        console.log(`[Extraction] Success. Found ${parsed.experience?.length || 0} roles and ${parsed.projects?.length || 0} projects.`);
-        return { data: parsed, usage: (response as any).usageMetadata, _model: primaryModel };
-      }
-    } catch (quotaError: any) {
-      const errorMsg = quotaError?.message?.toLowerCase() || "";
-      if (errorMsg.includes("quota") || errorMsg.includes("429") || errorMsg.includes("resource_exhausted")) {
-        console.log(`[Optimization] ${primaryModel} quota reached. Trying ${fallbackModel}...`);
+    for (const modelName of modelChain) {
+      try {
+        console.log(`[Nexus AI] Stage 1: Extraction. Attempting with ${modelName}...`);
         const response = await genAI.models.generateContent({
-          model: fallbackModel,
+          model: modelName,
           contents: prompt,
           config: { responseMimeType: "application/json" }
         });
@@ -150,15 +146,26 @@ export async function extractRelevantResumeData(resumeText: string, geminiApiKey
         const parsed = jsonMatch ? JSON.parse(jsonMatch[0]) : null;
         
         if (parsed) {
-          return { data: parsed, usage: (response as any).usageMetadata, _model: fallbackModel };
+          console.log(`[Extraction] Success (${modelName}). Found ${parsed.experience?.length || 0} roles and ${parsed.projects?.length || 0} projects.`);
+          return { data: parsed, usage: (response as any).usageMetadata, _model: modelName };
         }
-      } else {
-        throw quotaError;
+      } catch (err: any) {
+        if (isAuthKeyError(err)) {
+          throw err;
+        }
+        if (shouldFallbackModel(err, modelName)) {
+          console.log(`[Optimization] ${modelName} unavailable (${err?.message || err}). Trying next fallback...`);
+          continue;
+        }
+        throw err;
       }
     }
     return { data: null, usage: null };
   } catch (error) {
     console.error("Error extracting resume data:", error);
+    if (isAuthKeyError(error)) {
+      throw error;
+    }
     return { data: null, usage: null };
   }
 }
@@ -198,7 +205,13 @@ export async function extractJDKeywords(jobDescription: string, geminiApiKey: st
     }
   }
 
-  const genAI = new GoogleGenAI(geminiApiKey ? { apiKey: geminiApiKey } : {});
+  const cleanGeminiKey = sanitizeApiKey(geminiApiKey);
+  if (!cleanGeminiKey) {
+    console.warn("[Nexus AI] Stage 1: No valid Gemini API key available for JD keywords.");
+    return { data: [], usage: null };
+  }
+
+  const genAI = new GoogleGenAI({ apiKey: cleanGeminiKey });
   const trimmedJD = trimInput(jobDescription, 10000);
 
   const prompt = `
@@ -209,31 +222,15 @@ export async function extractJDKeywords(jobDescription: string, geminiApiKey: st
     ${trimmedJD}
   `;
 
-  // Stage 1: JD Analysis
-  let primaryModel = "gemini-3.1-flash-lite"; // Swapped to lite as primary
-  let fallbackModel = "gemini-3.5-flash";
+  // Stage 1: JD Analysis with fallback across quota/503/model-unavailable errors
+  const modelChain = getGeminiFallbackChain(DEFAULT_GEMINI_LITE_MODEL);
 
   try {
-    try {
-      console.log(`[Nexus AI] Stage 1: JD Keywords. Attempting with ${primaryModel}...`);
-      const response = await genAI.models.generateContent({
-        model: primaryModel,
-        contents: prompt,
-        config: { responseMimeType: "application/json" }
-      });
-      const text = response.text || "";
-      const jsonMatch = text.match(/\[[\s\S]*\]/);
-      const keywords = jsonMatch ? JSON.parse(jsonMatch[0]) : [];
-      
-      if (keywords && keywords.length > 0) {
-        return { data: keywords, usage: (response as any).usageMetadata, _model: primaryModel };
-      }
-    } catch (quotaError: any) {
-      const errorMsg = quotaError?.message?.toLowerCase() || "";
-      if (errorMsg.includes("quota") || errorMsg.includes("429") || errorMsg.includes("resource_exhausted")) {
-        console.log(`[Optimization] ${primaryModel} quota reached. Trying ${fallbackModel}...`);
+    for (const modelName of modelChain) {
+      try {
+        console.log(`[Nexus AI] Stage 1: JD Keywords. Attempting with ${modelName}...`);
         const response = await genAI.models.generateContent({
-          model: fallbackModel,
+          model: modelName,
           contents: prompt,
           config: { responseMimeType: "application/json" }
         });
@@ -242,15 +239,25 @@ export async function extractJDKeywords(jobDescription: string, geminiApiKey: st
         const keywords = jsonMatch ? JSON.parse(jsonMatch[0]) : [];
         
         if (keywords && keywords.length > 0) {
-          return { data: keywords, usage: (response as any).usageMetadata, _model: fallbackModel };
+          return { data: keywords, usage: (response as any).usageMetadata, _model: modelName };
         }
-      } else {
-        throw quotaError;
+      } catch (err: any) {
+        if (isAuthKeyError(err)) {
+          throw err;
+        }
+        if (shouldFallbackModel(err, modelName)) {
+          console.log(`[Optimization] ${modelName} unavailable (${err?.message || err}). Trying next fallback...`);
+          continue;
+        }
+        throw err;
       }
     }
     return { data: [], usage: null };
   } catch (error) {
     console.error("Error extracting JD keywords:", error);
+    if (isAuthKeyError(error)) {
+      throw error;
+    }
     return { data: [], usage: null };
   }
 }

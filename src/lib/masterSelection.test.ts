@@ -1,6 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { EDITOR_CANDIDATE_ID, compareMasterResumes, hasUnsavedEdits, selectMasterSource } from "./masterSelection";
+import {
+  EDITOR_CANDIDATE_ID,
+  compareMasterResumes,
+  hasUnsavedEdits,
+  reconcileBundledEducation,
+  reconcileBundledEducationText,
+  selectMasterSource,
+} from "./masterSelection";
 import type { MasterResume } from "../types";
 
 function master(id: string, skills: string[]): MasterResume {
@@ -98,4 +105,50 @@ test("nothing is switched when the editor text already wins or nothing can be sc
   const empty = selectMasterSource([], jd, "x", "");
   assert.equal(empty.best, null);
   assert.equal(empty.syncEditor, false);
+});
+
+test("reconcileBundledEducation upgrades stale semester 5 entries to bundled semester 6", () => {
+  const bundled = {
+    education: [{ institution: "Chandigarh University", degree: "Bachelor of Computer Applications (BCA)", semester: "6", expected_completion: "2027" }],
+  };
+  const stale = master("default", ["Azure"]);
+  stale.data.education = [{ institution: "Chandigarh University", degree: "Bachelor of Computer Applications (BCA)", semester: "5", expected_completion: "2027" } as any];
+
+  const { resumes, changed } = reconcileBundledEducation([stale], bundled);
+  assert.equal(changed, true);
+  assert.equal((resumes[0].data.education[0] as any).semester, "6");
+
+  const plain = reconcileBundledEducationText("Chandigarh University | Bachelor of Computer Applications (BCA) | Sem - 5 | Expected 2027", bundled);
+  assert.equal(plain.changed, true);
+  assert.ok(plain.text.includes("Sem - 6"));
+
+  const pursuing = master("pursuing", ["Azure"]);
+  pursuing.data.education = [{ institution: "Chandigarh University", degree: "Bachelor of Computer Applications (BCA)", semester: "Pursuing (Sem 5)", expected_completion: "2027" } as any];
+  const pursuingRes = reconcileBundledEducation([pursuing], bundled);
+  assert.equal(pursuingRes.changed, true);
+  assert.equal((pursuingRes.resumes[0].data.education[0] as any).semester, "Pursuing (Sem 6)");
+
+  const ordinalText = reconcileBundledEducationText("Chandigarh University | BCA | 5th Sem | Expected 2027", bundled);
+  assert.equal(ordinalText.changed, true);
+  assert.ok(ordinalText.text.includes("6th Sem"));
+
+  const abbrev = master("abbrev", ["Azure"]);
+  abbrev.data.education = [{ institution: "Chandigarh University", degree: "BCA", semester: "5th Sem", expected_completion: "2027" } as any];
+  const abbrevRes = reconcileBundledEducation([abbrev], bundled);
+  assert.equal(abbrevRes.changed, true);
+  assert.equal((abbrevRes.resumes[0].data.education[0] as any).semester, "6th Sem");
+
+  const juneBundled = {
+    education: [{ institution: "Chandigarh University", degree: "Bachelor of Computer Applications (BCA)", semester: "6", expected_completion: "June 2027" }],
+  };
+  const cuText = reconcileBundledEducationText("BCA | Chandigarh University (CU) | Expected March 2027", juneBundled);
+  assert.equal(cuText.changed, true);
+  assert.equal(cuText.text, "BCA | Chandigarh University (CU) | Sem 6 | Expected June 2027");
+
+  const cuObj = master("cuObj", ["Azure"]);
+  cuObj.data.education = [{ degree: "BCA", institution: "Chandigarh University (CU)", expected_completion: "March 2027" } as any];
+  const cuObjRes = reconcileBundledEducation([cuObj], juneBundled);
+  assert.equal(cuObjRes.changed, true);
+  assert.equal((cuObjRes.resumes[0].data.education[0] as any).semester, "6");
+  assert.equal((cuObjRes.resumes[0].data.education[0] as any).expected_completion, "June 2027");
 });

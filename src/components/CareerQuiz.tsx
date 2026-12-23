@@ -61,7 +61,7 @@ export const CareerQuiz: React.FC<CareerQuizProps> = ({ toolId, title, isDarkMod
 
       const ai = new GoogleGenAI({ apiKey });
       const chat = ai.chats.create({
-        model: 'gemini-3-flash-preview',
+        model: 'gemini-4-hydrogen',
         config: {
           systemInstruction: getSystemPrompt(),
           temperature: 0.7,

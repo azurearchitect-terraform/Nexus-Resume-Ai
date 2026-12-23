@@ -32,9 +32,15 @@ import {
   linkStarStories,
 } from "../src/lib/impactScore";
 import type { FigureIndex } from "../src/lib/impactScore";
+import {
+  DEFAULT_GEMINI_MODEL,
+  getGeminiFallbackChain,
+  isAuthKeyError,
+  isRetryableAiError,
+  shouldFallbackModel,
+} from "../src/lib/aiConfig";
 
-const PRIMARY_MODEL = "gemini-3.5-flash";
-const FALLBACK_MODEL = "gemini-3.1-flash-lite";
+const PRIMARY_MODEL = DEFAULT_GEMINI_MODEL;
 /** Failed or unparseable calls tolerated per role before falling back to the source bullets. */
 const MAX_CALL_FAILURES = 3;
 /** Interview-prep stories kept for the whole document. */
@@ -293,28 +299,35 @@ function linkRoleStories(output: RoleOutput, role: any): number {
 }
 
 function geminiCaller(genAI: GoogleGenAI): RoleModelCaller {
+  const chain = getGeminiFallbackChain(PRIMARY_MODEL);
   return async (prompt: string) => {
     const contents = [{ role: "user", parts: [{ text: prompt }] }];
-    try {
-      const res = await genAI.models.generateContent({
-        model: PRIMARY_MODEL,
-        contents,
-        config: {
-          responseMimeType: "application/json",
-          // Low thinking keeps per-role calls cheap; the validator and retry carry the quality bar.
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      });
-      return res.text || "";
-    } catch (e: any) {
-      console.warn(`[RoleGen] ${PRIMARY_MODEL} failed (${e?.message || e}), trying ${FALLBACK_MODEL}...`);
-      const res = await genAI.models.generateContent({
-        model: FALLBACK_MODEL,
-        contents,
-        config: { responseMimeType: "application/json" },
-      });
-      return res.text || "";
+    let lastError: any = null;
+    for (const model of chain) {
+      try {
+        const config: any = { responseMimeType: "application/json" };
+        if (model.startsWith("gemini-4")) {
+          // Low thinking keeps per-role calls fast; the validator and retry carry the quality bar.
+          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+        }
+        const res = await genAI.models.generateContent({
+          model,
+          contents,
+          config,
+        });
+        return res.text || "";
+      } catch (e: any) {
+        lastError = e;
+        if (isAuthKeyError(e) || !shouldFallbackModel(e, model)) {
+          throw e;
+        }
+        if (isRetryableAiError(e)) {
+          await sleep(600 + Math.random() * 400);
+        }
+        console.warn(`[RoleGen] ${model} failed (${e?.message || e}), trying next fallback...`);
+      }
     }
+    throw lastError || new Error("All Gemini fallback models failed for role generation.");
   };
 }
 
@@ -489,8 +502,15 @@ export async function generatePerRole(
     ? describeBudgetRules("   ", { rules, platform: options.budgetPlan?.platform })
     : undefined;
 
-  return Promise.all(
-    roles.map((role, index) => {
+  // Limit concurrency for real API calls to avoid bursting Free-Tier RPM limits
+  const concurrency = options.callModel ? roles.length : 2;
+  const results = new Array<RoleGenerationResult>(roles.length);
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < roles.length) {
+      const index = cursor++;
+      const role = roles[index];
       let trendBrief: string | undefined;
       if (options.trends) {
         try {
@@ -504,13 +524,16 @@ export async function generatePerRole(
           console.warn(`[RoleGen] role ${index + 1}: LinkedIn trend brief unavailable:`, e?.message || e);
         }
       }
-      return generateRole(callModel, role, index, shared, {
+      results[index] = await generateRole(callModel, role, index, shared, {
         plannedBudget: options.budgetPlan?.budgets[index] ?? null,
         budgetRules,
         trendBrief,
       });
-    })
-  );
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, concurrency), Math.max(1, roles.length)) }, () => worker()));
+  return results;
 }
 
 function competencyKey(story: any): string {

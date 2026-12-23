@@ -38,6 +38,15 @@ import {
 } from "./src/lib/linkedinTrends";
 import { JobMarketTrendService } from "./server/jobMarketTrends";
 import { needsMarketTrends, resolveRequestTrends } from "./server/trendResolution";
+import {
+  DEFAULT_GEMINI_LITE_MODEL,
+  DEFAULT_GEMINI_MODEL,
+  getGeminiFallbackChain,
+  isAuthKeyError,
+  normalizeAiProvider,
+  sanitizeApiKey,
+  shouldFallbackModel,
+} from "./src/lib/aiConfig";
 // import { scrapeJobs } from "./server/jobScraper";
 
 dotenv.config();
@@ -67,7 +76,7 @@ if (!fs.existsSync(firebaseConfigPath)) {
   try {
     firestoreApp = admin.app("firestore");
   } catch {
-    firestoreApp = admin.initializeApp({}, "firestore");
+    firestoreApp = admin.initializeApp({ projectId: firebaseConfig.projectId }, "firestore");
   }
 
   // Robust Firestore initialization: fallback to default database if specific ID fails or is not provided
@@ -87,7 +96,31 @@ function requireFirestore(): admin.firestore.Firestore {
   return db;
 }
 
-// Helper to get API keys from Firestore securely
+// Helper to extract keys from encryptedApiKey string or JSON
+function parseKeyPayload(rawOrEncrypted: string, providerHint?: "gemini" | "openai"): { gemini?: string; openai?: string } {
+  const trimmed = typeof rawOrEncrypted === "string" ? rawOrEncrypted.trim() : "";
+  if (!trimmed) return {};
+  const decrypted = trimmed.includes(":") ? decrypt(trimmed) : trimmed;
+  try {
+    const parsed = JSON.parse(decrypted);
+    if (parsed && typeof parsed === "object") {
+      return {
+        gemini: sanitizeApiKey(parsed.gemini),
+        openai: sanitizeApiKey(parsed.openai),
+      };
+    }
+  } catch {
+    // Plain key string
+  }
+  const clean = sanitizeApiKey(decrypted);
+  if (!clean) return {};
+  if (providerHint === "openai" || clean.startsWith("sk-")) {
+    return { openai: clean };
+  }
+  return { gemini: clean };
+}
+
+// Helper to get API keys from Firestore securely (checks encryptedApiKey + AI Manager aiModels)
 async function getApiKeys(idToken: string) {
     if (idToken === "SYSTEM_PIPELINE" || !idToken || idToken === "undefined" || idToken === "null") return null;
     try {
@@ -96,39 +129,52 @@ async function getApiKeys(idToken: string) {
       const doc = await requireFirestore().collection("users").doc(uid).get();
       
       if (!doc.exists) {
-        return null; // Return null instead of throwing
-      }
-      
-      let data = doc.data();
-      
-      // Strictly use user-specific key. No fallback to shared admin key.
-      if (!data || !data.encryptedApiKey) {
-        console.log(`[Server] User ${uid} key missing in Firestore.`);
         return null;
       }
       
-      console.log(`[Server] Using strictly user-specific key for ${uid}.`);
-
-      if (!data || !data.encryptedApiKey) {
-        return null; // Return null instead of throwing
+      const data = doc.data();
+      if (!data) {
+        return null;
       }
 
-      // Decrypt the keys before returning
-      try {
-        const decrypted = decrypt(data.encryptedApiKey);
+      let geminiKey = "";
+      let openaiKey = "";
+
+      if (data.encryptedApiKey) {
         try {
-          return JSON.parse(decrypted);
-        } catch (e) {
-          // Fallback for older single-key format
-          return { gemini: decrypted };
+          const parsed = parseKeyPayload(data.encryptedApiKey);
+          if (parsed.gemini) geminiKey = parsed.gemini;
+          if (parsed.openai) openaiKey = parsed.openai;
+        } catch (error: any) {
+          if (error.message?.includes("DECRYPTION_FAILED")) {
+            console.warn(`[Server] Decryption failed for user ${uid}. Checking AI Manager models.`);
+          }
         }
-      } catch (error: any) {
-        if (error.message.includes("DECRYPTION_FAILED")) {
-          console.warn(`[Server] Decryption failed for user ${uid}. Treating as no key found.`);
-          return null;
-        }
-        return null; // Fallback to null on decryption error
       }
+
+      // Also resolve keys configured in AI Model Manager (active model takes precedence for its provider)
+      if (Array.isArray(data.aiModels) && data.aiModels.length > 0) {
+        const sortedModels = [...data.aiModels].sort((a: any, b: any) => (b?.isActive ? 1 : 0) - (a?.isActive ? 1 : 0));
+        let modelGemini = "";
+        let modelOpenai = "";
+        for (const m of sortedModels) {
+          const prov = normalizeAiProvider(m?.provider);
+          const key = sanitizeApiKey(m?.apiKey);
+          if (!key) continue;
+          if (prov === "gemini" && !modelGemini) modelGemini = key;
+          if (prov === "openai" && !modelOpenai) modelOpenai = key;
+        }
+        if (modelGemini) geminiKey = modelGemini;
+        if (modelOpenai) openaiKey = modelOpenai;
+      }
+
+      if (!geminiKey && !openaiKey) {
+        console.log(`[Server] User ${uid} key missing in Firestore.`);
+        return null;
+      }
+
+      console.log(`[Server] Resolved user-specific keys for ${uid} (gemini=${!!geminiKey}, openai=${!!openaiKey}).`);
+      return { gemini: geminiKey, openai: openaiKey };
     } catch (error) {
       console.warn("[Server] Token verification or key fetch failed, falling back to system keys:", error instanceof Error ? error.message : String(error));
       return null;
@@ -164,8 +210,8 @@ setInterval(() => {
 // We use a stable key derived from GEMINI_API_KEY if ENCRYPTION_KEY is not provided.
 // This prevents "bad decrypt" errors after server restarts.
 const getEncryptionKey = () => {
-  const envKey = process.env.ENCRYPTION_KEY;
-  const geminiKey = process.env.GEMINI_API_KEY;
+  const envKey = sanitizeApiKey(process.env.ENCRYPTION_KEY);
+  const geminiKey = sanitizeApiKey(process.env.GEMINI_API_KEY);
   
   if (envKey) {
     if (envKey.length === 64) {
@@ -198,6 +244,7 @@ function encrypt(text: string) {
 }
 
 const STATIC_FALLBACK_KEY = "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b";
+const LEGACY_PLACEHOLDER_KEY = crypto.createHash('sha256').update("MY_GEMINI_API_KEY").digest('hex');
 
 function decrypt(text: string) {
   if (!text) return "";
@@ -225,6 +272,11 @@ function decrypt(text: string) {
   if (result === null && ENCRYPTION_KEY !== STATIC_FALLBACK_KEY) {
     console.log("[Decrypt] Primary key mismatch. Attempting static fallback decryption...");
     result = attemptDecrypt(STATIC_FALLBACK_KEY);
+  }
+
+  // Also try legacy placeholder-derived key if previously encrypted with default .env
+  if (result === null && ENCRYPTION_KEY !== LEGACY_PLACEHOLDER_KEY) {
+    result = attemptDecrypt(LEGACY_PLACEHOLDER_KEY);
   }
 
   if (result !== null) {
@@ -818,6 +870,8 @@ async function startServer() {
       targetCompany,
       brainDump,
       apiKey,
+      geminiApiKey: bodyGeminiApiKey,
+      openaiApiKey: bodyOpenaiApiKey,
       bulletRules: requestedBulletRules,
       linkedinTrends,
       trendImport
@@ -845,8 +899,8 @@ async function startServer() {
       if (resolution.warning) console.warn("[Pipeline] Continuing without job-market trends:", resolution.warning);
       // 1. Fetch keys securely from Firestore
       const keys = await getApiKeys(idToken);
-      let geminiKey = keys?.gemini || "";
-      let openaiKey = keys?.openai || "";
+      let geminiKey = sanitizeApiKey(keys?.gemini);
+      let openaiKey = sanitizeApiKey(keys?.openai);
       
       // 1.1 Fetch Master Resumes from Firestore
       let masterResumes: any[] = [];
@@ -858,55 +912,57 @@ async function startServer() {
         console.warn("[Pipeline] Failed to fetch master resumes, proceeding without them:", err);
       }
       
-      // Only fall back to system key if NO identity is provided (Guest Mode)
-      if (!idToken) {
-        geminiKey = geminiKey || process.env.GEMINI_API_KEY || "";
-        openaiKey = openaiKey || "";
-      }
-      
-      if (!geminiKey && !idToken) {
-         console.warn("No API key found in Guest Mode. System may fall back to platform default.");
-      }
+      // Fall back to configured non-placeholder environment keys if user keys are absent
+      geminiKey = geminiKey || sanitizeApiKey(process.env.GEMINI_API_KEY);
+      openaiKey = openaiKey || sanitizeApiKey(process.env.OPENAI_API_KEY);
 
-      // 2. Override with API key from request if provided (supports both raw and encrypted)
+      // 2. Override with API keys from request if provided (supports encrypted blobs & raw keys)
       if (apiKey) {
         try {
-          const decrypted = decrypt(apiKey);
-          let parsedKeys: any = {};
-          try {
-            parsedKeys = JSON.parse(decrypted);
-          } catch (e) {
-            parsedKeys = { gemini: decrypted };
-          }
+          const parsedKeys = parseKeyPayload(apiKey);
           if (parsedKeys.gemini) geminiKey = parsedKeys.gemini;
           if (parsedKeys.openai) openaiKey = parsedKeys.openai;
         } catch (e) {
-          // If decryption fails, assume it's a raw key (for Gemini)
-          if (typeof apiKey === 'string' && apiKey.length > 20) {
-             geminiKey = apiKey;
-          }
+          console.warn("[Pipeline] Failed to parse request apiKey:", e instanceof Error ? e.message : e);
+        }
+      }
+      if (bodyGeminiApiKey) {
+        try {
+          const parsed = parseKeyPayload(bodyGeminiApiKey, "gemini");
+          if (parsed.gemini) geminiKey = parsed.gemini;
+        } catch (e) {
+          console.warn("[Pipeline] Failed to parse request geminiApiKey:", e instanceof Error ? e.message : e);
+        }
+      }
+      if (bodyOpenaiApiKey) {
+        try {
+          const parsed = parseKeyPayload(bodyOpenaiApiKey, "openai");
+          if (parsed.openai) openaiKey = parsed.openai;
+        } catch (e) {
+          console.warn("[Pipeline] Failed to parse request openaiApiKey:", e instanceof Error ? e.message : e);
         }
       }
       
-      if (!geminiKey) console.warn("Gemini API key not found. Expecting platform-provided authentication to be available.");
+      if (!geminiKey) console.warn("Gemini API key not found. Check Profile Settings, AI Model Manager, or .env.");
       
       const selectedPipeline = pipelineType || 'hybrid-gemini';
 
       const config: any = {};
       if (geminiKey) config.apiKey = geminiKey;
       
-      // Need to find where Gemini is instantiated to update it
-      // Let's first verify where it's initialized and how it's used before changing too much.
-
-      // 2. Check Cache First (Key includes all relevant fields + API key presence to avoid stale results from different keys)
+      // 2. Check Cache First (Include model, company, brainDump, and API key presence to avoid stale results)
       const cacheKey = pipelineCache.generateKey({ 
         resumeText: resumeText,
         jobDescription: jobDescription,
         targetRole, 
+        targetCompany: targetCompany || '',
+        brainDump: brainDump || '',
         mode, 
         audience, 
         customPrompt,
         pipelineType: selectedPipeline,
+        geminiModel: req.body?.geminiModel || '',
+        openaiModel: req.body?.openaiModel || '',
         hasGemini: !!geminiKey,
         hasOpenAI: !!openaiKey,
         ...(bulletRules ? { bulletRules: bulletRulesFingerprint(bulletRules) } : {}),
@@ -930,12 +986,12 @@ async function startServer() {
         return res.json(cachedResult);
       }
 
-      if (!geminiKey && !openaiKey && !process.env.GEMINI_API_KEY) {
-        throw new Error("No valid API keys found. Please provide at least 1 Gemini or OpenAI API key in your profile.");
+      if (!geminiKey && !openaiKey) {
+        return res.status(401).json({ error: "No valid API keys found. Please provide a valid Gemini or OpenAI API key in Profile Settings or AI Model Manager." });
       }
 
       // STEP 1: Gemini (Cheap) - Extraction & Analysis
-      console.log(`[Pipeline] Step 1: Gemini Extraction (${geminiKey ? 'User Key' : 'System Key'})...`);
+      console.log(`[Pipeline] Step 1: Extraction (${geminiKey ? 'Gemini Key Ready' : 'No Gemini Key'}, ${openaiKey ? 'OpenAI Key Ready' : 'No OpenAI Key'})...`);
       const [resumeExtraction, jdExtraction] = await Promise.all([
         Optimization.extractRelevantResumeData(resumeText, geminiKey, openaiKey, selectedPipeline),
         Optimization.extractJDKeywords(jobDescription, geminiKey, openaiKey, selectedPipeline)
@@ -943,7 +999,7 @@ async function startServer() {
 
       const resumeData = resumeExtraction?.data;
       const jdKeywords = jdExtraction?.data || [];
-      const extractionModelUsed = (resumeExtraction as any)?._model || "gemini-3-flash-preview";
+      const extractionModelUsed = (resumeExtraction as any)?._model || DEFAULT_GEMINI_MODEL;
       
       const geminiUsage = {
         promptTokenCount: (resumeExtraction?.usage?.promptTokenCount || 0) + (jdExtraction?.usage?.promptTokenCount || 0),
@@ -993,7 +1049,10 @@ async function startServer() {
       });
 
       let result;
-      let usedModel = pipelineType === 'hybrid-openai' ? "gpt-4o" : "gemini-3.1-pro-preview";
+      let usedModel =
+        pipelineType === 'hybrid-openai'
+          ? (typeof req.body?.openaiModel === "string" && req.body.openaiModel.trim() ? req.body.openaiModel.trim() : "gpt-4o")
+          : (typeof req.body?.geminiModel === "string" && req.body.geminiModel.trim() ? req.body.geminiModel.trim() : DEFAULT_GEMINI_MODEL);
 
       if (pipelineType === 'hybrid-openai') {
         // OPENAI BRANCH
@@ -1054,26 +1113,36 @@ async function startServer() {
             _model: usedModel
           };
         } catch (openaiError: any) {
-          console.warn("[Pipeline] OpenAI Premium Failed, falling back to Gemini Flash Lite...", openaiError.message);
-          // CRITICAL FALLBACK: If OpenAI (Premium) fails, use Gemini 3.1 Flash Lite then 3.5 Flash
-          let fallbackModelName = "gemini-3.1-flash-lite";
+          console.warn("[Pipeline] OpenAI Premium Failed, falling back to Gemini...", openaiError.message);
+          if (!geminiKey) {
+            throw openaiError;
+          }
           const genAI = new GoogleGenAI({ apiKey: geminiKey });
-          
-          let fallbackResult;
-          try {
-            fallbackResult = await genAI.models.generateContent({
-              model: fallbackModelName,
-              contents: [{ role: 'user', parts: [{ text: finalPrompt }] }],
-              config: { responseMimeType: "application/json" }
-            });
-          } catch (e) {
-            console.warn(`[Pipeline] Fallback to ${fallbackModelName} failed, trying 3.5-flash...`);
-            fallbackModelName = "gemini-3.5-flash";
-            fallbackResult = await genAI.models.generateContent({
-              model: fallbackModelName,
-              contents: [{ role: 'user', parts: [{ text: finalPrompt }] }],
-              config: { responseMimeType: "application/json" }
-            });
+          const fallbackChain = getGeminiFallbackChain(DEFAULT_GEMINI_MODEL);
+          let fallbackResult: any = null;
+          let fallbackModelName = fallbackChain[0];
+          let lastFallbackError: any = null;
+
+          for (const candidateModel of fallbackChain) {
+            try {
+              fallbackModelName = candidateModel;
+              fallbackResult = await genAI.models.generateContent({
+                model: candidateModel,
+                contents: [{ role: 'user', parts: [{ text: finalPrompt }] }],
+                config: { responseMimeType: "application/json" }
+              });
+              break;
+            } catch (e: any) {
+              lastFallbackError = e;
+              if (isAuthKeyError(e) || !shouldFallbackModel(e, candidateModel)) {
+                throw e;
+              }
+              console.warn(`[Pipeline] Fallback model ${candidateModel} failed (${e?.message || e}), trying next...`);
+            }
+          }
+
+          if (!fallbackResult) {
+            throw lastFallbackError || openaiError;
           }
           
           const text = fallbackResult.text || "";
@@ -1153,15 +1222,37 @@ async function startServer() {
 
         // 2. Generate Roles Individually (Parallel) and Deduplicate
         console.log(`[Pipeline] Spawning meta generation and ${optimizedInput.experience.length} role generation tasks...`);
-        const [metaResponse, roleResults] = await Promise.all([
-          genAI.models.generateContent({
-            model: usedModel,
-            contents: [{ role: 'user', parts: [{ text: metaPrompt }] }],
-            config: { 
-              responseMimeType: "application/json",
-              thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM }
+        const generateMetaWithFallback = async () => {
+          const chain = getGeminiFallbackChain(usedModel);
+          let lastErr: any = null;
+          for (const candidateModel of chain) {
+            try {
+              const config: any = { responseMimeType: "application/json" };
+              if (candidateModel === "gemini-4-carbon" || candidateModel === "gemini-4-neon") {
+                config.thinkingConfig = { thinkingLevel: ThinkingLevel.MEDIUM };
+              } else if (candidateModel.startsWith("gemini-4")) {
+                config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+              }
+              const resp = await genAI.models.generateContent({
+                model: candidateModel,
+                contents: [{ role: 'user', parts: [{ text: metaPrompt }] }],
+                config,
+              });
+              usedModel = candidateModel;
+              return resp;
+            } catch (e: any) {
+              lastErr = e;
+              if (isAuthKeyError(e) || !shouldFallbackModel(e, candidateModel)) {
+                throw e;
+              }
+              console.warn(`[Pipeline] Meta generation on ${candidateModel} failed (${e?.message || e}), trying next fallback...`);
             }
-          }),
+          }
+          throw lastErr || new Error("Meta generation failed across all Gemini models.");
+        };
+
+        const [metaResponse, roleResults] = await Promise.all([
+          generateMetaWithFallback(),
           generatePerRole(
             optimizedInput.experience, 
             geminiKey, 
@@ -1206,6 +1297,7 @@ async function startServer() {
         console.log("[Pipeline] Step 4: Multi-Agent Review...");
         const agentFeedback = await runAgents(finalResult, geminiKey);
 
+        const allRolesFallback = roleResults.length > 0 && roleResults.every((r) => r.generation?.fallback);
         result = {
           result: JSON.stringify(finalResult),
           agentFeedback,
@@ -1217,7 +1309,8 @@ async function startServer() {
           geminiUsage,
           intermediateData: { resumeData, jdKeywords },
           _model: usedModel,
-          _optimized: true,
+          _optimized: !allRolesFallback,
+          _fallback: allRolesFallback,
           _split_gen: true,
           _agents: true
         };
@@ -1254,9 +1347,11 @@ async function startServer() {
       result.result = JSON.stringify(parsedResult);
     }
 
-    // STEP 5: Cache Result (Merged/Unified)
+    // STEP 5: Cache Result (Never cache failed/fallback-only runs)
     if (result) {
-      Optimization.saveToCache(cacheKey, result);
+      if (!(result as any)._fallback) {
+        Optimization.saveToCache(cacheKey, result);
+      }
       res.json(result);
     }
     } catch (error: any) {
@@ -1291,11 +1386,14 @@ async function startServer() {
       // 1. GET KEYS
       // ===============================
       const keys = await getApiKeys(idToken);
-      let geminiKey = process.env.GEMINI_API_KEY;
+      let geminiKey = sanitizeApiKey(process.env.GEMINI_API_KEY);
       if (keys && keys.gemini) {
         geminiKey = keys.gemini;
-      } else {
+      } else if (geminiKey) {
         console.warn("User has no API key configured. Using system key.");
+      }
+      if (!geminiKey) {
+        return res.status(401).json({ error: "No valid Gemini API key found. Please configure your key in Profile Settings or AI Model Manager." });
       }
   
       // ===============================
@@ -1489,27 +1587,118 @@ async function startServer() {
     }
   });
 
-  app.post("/api/diagnose/gemini", async (req, res) => {
-    const { idToken } = req.body;
-    try {
-      const keys = await getApiKeys(idToken);
-      const geminiKey = keys?.gemini || process.env.GEMINI_API_KEY;
-      if (!geminiKey) return res.status(401).json({ error: "No API key configured" });
+  // Direct OpenAI / Single-Engine Optimization Endpoint (used by frontend callAI)
+  app.post("/api/optimize", async (req, res) => {
+    const authHeader = req.header("Authorization");
+    const idToken = authHeader && authHeader.startsWith("Bearer ") ? authHeader.split("Bearer ")[1] : "";
+    const { prompt, model, engine, encryptedKey, apiKey } = req.body || {};
 
-      const ai = new GoogleGenAI({ apiKey: geminiKey });
-      
-      // Test 1: Simple List Models
-      await ai.models.list();
-      
-      // Test 2: Deep Research capability test (with minimal/dummy prompt to trigger error if key issue)
-      await ai.interactions.create({
-        agent: "deep-research-preview-04-2026",
-        input: "test connection",
-      }).catch(e => {
-        if(e.status === 400) throw e;
+    if (!prompt || typeof prompt !== "string") {
+      return res.status(400).json({ error: "Prompt is required" });
+    }
+
+    try {
+      let openaiKey = "";
+      const rawOrEnc = encryptedKey || apiKey;
+      if (rawOrEnc) {
+        try {
+          const parsed = parseKeyPayload(rawOrEnc, "openai");
+          if (parsed.openai) openaiKey = parsed.openai;
+        } catch (e: any) {
+          if (e?.message?.includes("DECRYPTION_FAILED")) {
+            return res.status(400).json({ error: e.message });
+          }
+        }
+      }
+
+      if (!openaiKey && idToken) {
+        const keys = await getApiKeys(idToken);
+        if (keys?.openai) openaiKey = sanitizeApiKey(keys.openai);
+      }
+
+      if (!openaiKey) {
+        openaiKey = sanitizeApiKey(process.env.OPENAI_API_KEY);
+      }
+
+      if (!openaiKey) {
+        return res.status(401).json({ error: "OpenAI API key is missing or invalid. Please add your OpenAI key in Profile Settings or AI Model Manager." });
+      }
+
+      const openai = new OpenAI({ apiKey: openaiKey });
+      const wantsJson = prompt.toLowerCase().includes("json");
+      const targetModel = typeof model === "string" && model.trim() ? model.trim() : "gpt-4o";
+
+      const completion = await openai.chat.completions.create({
+        model: targetModel,
+        messages: [{ role: "user", content: prompt }],
+        ...(wantsJson ? { response_format: { type: "json_object" } } : {}),
       });
 
-      res.status(200).json({ status: "ok" });
+      const content = completion.choices?.[0]?.message?.content || "";
+      return res.json({
+        result: content,
+        engine: engine || "openai",
+        model: targetModel,
+        usage: {
+          promptTokenCount: completion.usage?.prompt_tokens || 0,
+          candidatesTokenCount: completion.usage?.completion_tokens || 0,
+          totalTokenCount: completion.usage?.total_tokens || 0,
+        },
+      });
+    } catch (error: any) {
+      console.error("[/api/optimize] Error:", error);
+      const status = Number(error?.status) || 500;
+      return res.status(status).json({ error: error?.message || "OpenAI API call failed" });
+    }
+  });
+
+  app.post("/api/diagnose/gemini", async (req, res) => {
+    const { idToken, encryptedKey, geminiKey: rawGeminiKey } = req.body || {};
+    try {
+      let geminiKey = sanitizeApiKey(rawGeminiKey);
+      if (!geminiKey && encryptedKey) {
+        try {
+          geminiKey = sanitizeApiKey(parseKeyPayload(encryptedKey, "gemini").gemini);
+        } catch (e: any) {
+          if (e?.message?.includes("DECRYPTION_FAILED")) {
+            return res.status(400).json({ error: e.message });
+          }
+        }
+      }
+      if (!geminiKey) {
+        const keys = await getApiKeys(idToken);
+        geminiKey = sanitizeApiKey(keys?.gemini);
+      }
+      geminiKey = geminiKey || sanitizeApiKey(process.env.GEMINI_API_KEY);
+      if (!geminiKey) return res.status(401).json({ error: "No valid Gemini API key configured" });
+
+      const ai = new GoogleGenAI({ apiKey: geminiKey });
+
+      // Test 1: Validate key via Models list
+      await ai.models.list();
+
+      // Test 2: Verify generation works on free-tier/active models (avoid preview-only agents that reject free keys)
+      const chain = getGeminiFallbackChain(DEFAULT_GEMINI_LITE_MODEL);
+      let workingModel = "";
+      let lastErr: any = null;
+      for (const candidateModel of chain) {
+        try {
+          await ai.models.generateContent({
+            model: candidateModel,
+            contents: "Reply with OK.",
+          });
+          workingModel = candidateModel;
+          break;
+        } catch (e: any) {
+          lastErr = e;
+          if (isAuthKeyError(e) || !shouldFallbackModel(e, candidateModel)) {
+            throw e;
+          }
+        }
+      }
+      if (!workingModel) throw lastErr || new Error("No Gemini generation models responded.");
+
+      res.status(200).json({ status: "ok", model: workingModel });
     } catch (error: any) {
       console.error("[Diagnostics] Gemini Error:", error);
       res.status(500).json({ error: error.message || "Unknown error" });
@@ -1517,11 +1706,24 @@ async function startServer() {
   });
 
   app.post("/api/diagnose/openai", async (req, res) => {
-    const { idToken } = req.body;
+    const { idToken, encryptedKey, openaiKey: rawOpenaiKey } = req.body || {};
     try {
-      const keys = await getApiKeys(idToken);
-      const openaiKey = keys?.openai || process.env.OPENAI_API_KEY;
-      if (!openaiKey) return res.status(401).json({ error: "No API key configured" });
+      let openaiKey = sanitizeApiKey(rawOpenaiKey);
+      if (!openaiKey && encryptedKey) {
+        try {
+          openaiKey = sanitizeApiKey(parseKeyPayload(encryptedKey, "openai").openai);
+        } catch (e: any) {
+          if (e?.message?.includes("DECRYPTION_FAILED")) {
+            return res.status(400).json({ error: e.message });
+          }
+        }
+      }
+      if (!openaiKey) {
+        const keys = await getApiKeys(idToken);
+        openaiKey = sanitizeApiKey(keys?.openai);
+      }
+      openaiKey = openaiKey || sanitizeApiKey(process.env.OPENAI_API_KEY);
+      if (!openaiKey) return res.status(401).json({ error: "No valid OpenAI API key configured" });
 
       const openai = new OpenAI({ apiKey: openaiKey });
       await openai.models.list();
@@ -1537,7 +1739,7 @@ async function startServer() {
     try {
       const decodedToken = await admin.auth().verifyIdToken(idToken);
       const uid = decodedToken.uid;
-      const encrypted = encrypt(JSON.stringify({ gemini: geminiKey, openai: openaiKey }));
+      const encrypted = encrypt(JSON.stringify({ gemini: sanitizeApiKey(geminiKey), openai: sanitizeApiKey(openaiKey) }));
       await requireFirestore().collection("users").doc(uid).set({ encryptedApiKey: encrypted }, { merge: true });
       res.status(200).json({ success: true });
     } catch (error: any) {
@@ -1548,18 +1750,27 @@ async function startServer() {
 
   // OMNI FEATURES: Vision Scanning
   app.post("/api/gemini/scan-resume", async (req, res) => {
-    const { imageData, mimeType, idToken } = req.body;
+    const { imageData, mimeType, idToken, encryptedKey, apiKey } = req.body;
     if (!imageData) return res.status(400).json({ error: "Image data required" });
 
     try {
-      const keys = await getApiKeys(idToken);
-      const geminiKey = keys?.gemini || (!idToken ? process.env.GEMINI_API_KEY : "");
+      let geminiKey = apiKey ? sanitizeApiKey(parseKeyPayload(apiKey, "gemini").gemini) : "";
+      if (!geminiKey && encryptedKey) {
+        geminiKey = sanitizeApiKey(parseKeyPayload(encryptedKey, "gemini").gemini);
+      }
+      if (!geminiKey) {
+        const keys = await getApiKeys(idToken);
+        geminiKey = sanitizeApiKey(keys?.gemini);
+      }
+      if (!geminiKey && !idToken) {
+        geminiKey = sanitizeApiKey(process.env.GEMINI_API_KEY);
+      }
       if (!geminiKey && idToken) return res.status(401).json({ error: "Personal API key required. Please update your profile settings." });
       if (!geminiKey) return res.status(401).json({ error: "No API key found" });
 
       const ai = new GoogleGenAI({ apiKey: geminiKey });
       const response = await ai.models.generateContent({
-        model: "gemini-3.5-flash",
+        model: DEFAULT_GEMINI_MODEL,
         contents: [{
           parts: [
             { inlineData: { data: imageData, mimeType: mimeType || "image/png" } },
@@ -1581,7 +1792,7 @@ async function startServer() {
     const { resume, jd, idToken } = req.body;
     try {
       const keys = await getApiKeys(idToken);
-      const geminiKey = keys?.gemini || process.env.GEMINI_API_KEY;
+      const geminiKey = sanitizeApiKey(keys?.gemini) || sanitizeApiKey(process.env.GEMINI_API_KEY);
       if (!geminiKey) return res.status(401).json({ error: "No API key found" });
 
       const ai = new GoogleGenAI({ apiKey: geminiKey });
@@ -1611,7 +1822,7 @@ async function startServer() {
     const { idToken } = req.query;
     try {
       const keys = await getApiKeys(idToken as string);
-      const geminiKey = keys?.gemini || process.env.GEMINI_API_KEY;
+      const geminiKey = sanitizeApiKey(keys?.gemini) || sanitizeApiKey(process.env.GEMINI_API_KEY);
       if (!geminiKey) return res.status(401).json({ error: "No API key found" });
 
       const ai = new GoogleGenAI({ apiKey: geminiKey });
@@ -1646,7 +1857,7 @@ async function startServer() {
     const { text, idToken } = req.body;
     try {
       const keys = await getApiKeys(idToken);
-      const geminiKey = keys?.gemini || (!idToken ? process.env.GEMINI_API_KEY : "");
+      const geminiKey = sanitizeApiKey(keys?.gemini) || (!idToken ? sanitizeApiKey(process.env.GEMINI_API_KEY) : "");
       if (!geminiKey && idToken) return res.status(401).json({ error: "Personal API key required. Please update your profile settings." });
       if (!geminiKey) return res.status(401).json({ error: "No API key found" });
 
@@ -1886,24 +2097,26 @@ async function startServer() {
       // computes page breaks from the untransformed layout box, so a transform
       // shrinks the painted pixels but leaves the pagination alone.
       const MAX_PAGES = 2;
-      const smallestTextPt = await page.evaluate(() => {
+      const measureSmallestTextPt = () => page.evaluate(() => {
         const sizes = Array.from(document.querySelectorAll("#resume-container *"))
           .filter(element => Array.from(element.childNodes).some(node => node.nodeType === Node.TEXT_NODE && node.textContent?.trim()))
           .map(element => parseFloat(getComputedStyle(element).fontSize) * 0.75)
           .filter(size => Number.isFinite(size) && size > 0);
         return sizes.length ? Math.min(...sizes) : 11;
       });
-      // Allow shrinking to keep content on exactly 2 pages. Floor is ~8.5pt effective
-      // text (still legible) and scale 0.4 (40% of full size) as an absolute bottom.
-      const MIN_SCALE = Math.min(1, Math.max(0.4, 8.5 / smallestTextPt));
+      let smallestTextPt = await measureSmallestTextPt();
+      // Keep the complete content on additional pages rather than forcing sub-10 pt text.
+      // A small cushion accounts for Chrome's fractional font-size quantization.
+      let minScale = Math.min(1, Math.max(0.5, 10.05 / smallestTextPt));
 
+      let pageMarginMm = 10;
       const renderAt = (s: number) => page.pdf({
         format: "A4",
         printBackground: true,
         displayHeaderFooter: false,
         preferCSSPageSize: true,
         scale: s,
-        margin: { top: '10mm', right: '10mm', bottom: '10mm', left: '10mm' }
+        margin: { top: `${pageMarginMm}mm`, right: `${pageMarginMm}mm`, bottom: `${pageMarginMm}mm`, left: `${pageMarginMm}mm` }
       });
 
       // Full size first - most resumes already fit and need no shrinking at all.
@@ -1923,9 +2136,9 @@ async function startServer() {
               paddingTop: parseFloat(style.paddingTop), paddingBottom: parseFloat(style.paddingBottom),
             };
           }));
-        for (const factor of [0.94, 0.88, 0.82, 0.76]) {
+        const applyDensity = async (factor: number, minLineHeightRatio: number) => {
           density = factor;
-          await page.evaluate(({ spacing, factor }) => {
+          await page.evaluate(({ spacing, factor, minLineHeightRatio }) => {
             const elements = document.querySelectorAll<HTMLElement>("#resume-container *");
             spacing.forEach((original, index) => {
               const element = elements[index];
@@ -1937,19 +2150,47 @@ async function startServer() {
               }
               if (Number.isFinite(original.lineHeight)) {
                 element.style.setProperty("line-height",
-                  `${Math.min(original.lineHeight, Math.max(original.fontSize * 1.2, original.lineHeight * factor))}px`, "important");
+                  `${Math.min(original.lineHeight, Math.max(original.fontSize * minLineHeightRatio, original.lineHeight * factor))}px`, "important");
               }
             });
-          }, { spacing, factor });
+          }, { spacing, factor, minLineHeightRatio });
           pdfBuffer = await renderAt(1);
           pageCount = countPdfPages(pdfBuffer);
+        };
+
+        for (const factor of [0.94, 0.88, 0.82, 0.76]) {
+          await applyDensity(factor, 1.2);
           if (pageCount > 0 && pageCount <= MAX_PAGES) break;
+        }
+
+        // Phase 2: Reclaim extra page padding/margins while keeping readable breathing room
+        // between roles and keeping every font size >= 10pt.
+        if (pageCount > MAX_PAGES) {
+          pageMarginMm = 8;
+          await page.addStyleTag({
+            content: `
+              @page { size: A4; margin: 8mm 8mm !important; }
+              #resume-container, .resume-page { padding: 0mm 1mm !important; }
+              #resume-container h1 { font-size: 16pt !important; margin-bottom: 3pt !important; }
+              #resume-container h2 { font-size: 11.5pt !important; margin-bottom: 3pt !important; padding-bottom: 1.5pt !important; }
+              #resume-container .resume-contact { font-size: 10.95pt !important; }
+              #resume-container .resume-section { margin-bottom: 5px !important; padding: 0 !important; }
+              #resume-container .resume-keep + .resume-keep { margin-top: 5pt !important; }
+              ul { padding-left: 15px !important; }
+            `
+          });
+          smallestTextPt = await measureSmallestTextPt();
+          minScale = Math.min(1, Math.max(0.5, 10.05 / smallestTextPt));
+          for (const factor of [0.72, 0.64, 0.56]) {
+            await applyDensity(factor, 1.18);
+            if (pageCount > 0 && pageCount <= MAX_PAGES) break;
+          }
         }
       }
 
       // pageCount === 0 means the buffer couldn't be parsed; fail open and ship it.
       if (pageCount > MAX_PAGES && !safeLayout) {
-        let lo = MIN_SCALE;
+        let lo = minScale;
         let hi = 1;
         let best: Uint8Array | null = null;
 
@@ -1957,7 +2198,7 @@ async function startServer() {
         const hint = Number(scale);
         const probes: number[] = [];
         if (Number.isFinite(hint) && hint > lo && hint <= hi) probes.push(hint);
-        for (let i = probes.length; i < 10; i++) probes.push(NaN);
+        for (let i = probes.length; i < 8; i++) probes.push(NaN);
 
         for (const seeded of probes) {
           const mid = Number.isFinite(seeded) ? seeded : (lo + hi) / 2;
@@ -1972,11 +2213,12 @@ async function startServer() {
           }
         }
 
-        // If the readable floor still overflows, go below MIN_SCALE as a last resort
-        // to keep everything on exactly 2 pages.
-        if (!best) {
-          finalScale = Math.max(0.35, MIN_SCALE * 0.85);
-          pdfBuffer = await renderAt(finalScale);
+        // Use the best 2-page PDF if found; otherwise preserve readable >=10pt pages.
+        if (best) {
+          pdfBuffer = best;
+        } else {
+          finalScale = minScale;
+          pdfBuffer = await renderAt(minScale);
         }
         pageCount = countPdfPages(pdfBuffer);
       }

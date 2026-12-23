@@ -153,10 +153,17 @@ test("education uses Degree | Institution | Sem - N | Expected YYYY and restores
   const generated = { ...source, education: [{ degree: entry.degree, institution: "chandigarh university", expected_completion: "2027" }] };
   const restored = canonicalResume(generated, {}, { ...source, education: [entry] });
   assert.equal(exportBlocks(restored).at(-1)?.text, "Bachelor of Computer Applications (BCA) | chandigarh university | Sem - 5 | Expected 2027");
+  const reverted = { ...source, education: [{ degree: entry.degree, institution: "Chandigarh University", semester: "5", expected_completion: "2027" }] };
+  const upgraded = canonicalResume(reverted, {}, { ...source, education: [{ ...entry, semester: "6" }] });
+  assert.equal(exportBlocks(upgraded).at(-1)?.text, "Bachelor of Computer Applications (BCA) | Chandigarh University | Sem - 6 | Expected 2027");
   assert.equal(canonicalResume(generated, {}, { ...source, education: [{ ...entry, institution: "Other University" }] }).education, generated.education,
     "details are never copied from a different institution");
   assert.equal(exportBlocks(canonicalResume({ ...source, education: [{ degree: "BSc", institution: "Example University" } as ResumeData["education"][number]] })).at(-1)?.text,
     "BSc | Example University", "no semester or date is invented");
+  assert.equal(exportBlocks(canonicalResume({ ...source, education: ["BCA | Chandigarh University (CU) | Expected March 2027"] as any })).at(-1)?.text,
+    "BCA | Chandigarh University (CU) | Sem 6 | Expected June 2027");
+  assert.equal(exportBlocks(canonicalResume({ ...source, education: [{ degree: "BCA", institution: "Chandigarh University (CU)", expected_completion: "March 2027" }] })).at(-1)?.text,
+    "BCA | Chandigarh University (CU) | Sem 6 | Expected June 2027");
 });
 
 test("Standard preview renders sections in canonical order so PDF text validation passes", () => {

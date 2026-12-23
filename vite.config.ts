@@ -5,11 +5,15 @@ import {defineConfig, loadEnv} from 'vite';
 
 export default defineConfig(({mode}) => {
   const env = loadEnv(mode, '.', '');
+  const sanitize = (value?: string) => {
+    const trimmed = (value || '').trim();
+    return trimmed && trimmed !== 'MY_GEMINI_API_KEY' && trimmed !== 'MY_OPENAI_API_KEY' ? trimmed : '';
+  };
   return {
     plugins: [react(), tailwindcss()],
     define: {
-      'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY),
-      'process.env.OPENAI_API_KEY': JSON.stringify(env.OPENAI_API_KEY),
+      'process.env.GEMINI_API_KEY': JSON.stringify(sanitize(env.GEMINI_API_KEY)),
+      'process.env.OPENAI_API_KEY': JSON.stringify(sanitize(env.OPENAI_API_KEY)),
     },
     resolve: {
       alias: {

@@ -52,29 +52,52 @@ export const MasterResumeManager: React.FC<MasterResumeManagerProps> = ({
     onAdd(newResume);
   };
 
-  const handleFileImport = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (!file || resumes.length >= 25) return;
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      try {
-        const content = e.target?.result as string;
-        const parsedData = JSON.parse(content);
-        const newResume: MasterResume = {
-          id: Date.now().toString(),
-          name: file.name.replace('.json', ''),
-          description: 'Imported from file',
-          data: parsedData,
-          createdAt: Date.now(),
-          isActive: false
-        };
-        onAdd(newResume);
-      } catch (err) {
-        alert("Error parsing JSON file");
-      }
-    };
-    reader.readAsText(file);
+  const handleFileImport = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const selectedFiles = Array.from(event.target.files || []);
     if (fileInputRef.current) fileInputRef.current.value = '';
+    if (!selectedFiles.length) return;
+
+    const remainingSlots = 25 - resumes.length;
+    if (remainingSlots <= 0) {
+      alert("Maximum of 25 master resumes reached.");
+      return;
+    }
+
+    const filesToImport = selectedFiles.slice(0, remainingSlots);
+    const failedFiles: string[] = [];
+
+    const results = await Promise.all(
+      filesToImport.map(async (file, index) => {
+        try {
+          const content = await file.text();
+          const parsedData = JSON.parse(content);
+          const now = Date.now();
+          const newResume: MasterResume = {
+            id: `${now}-${index}-${Math.random().toString(36).slice(2, 7)}`,
+            name: file.name.replace(/\.json$/i, ''),
+            description: 'Imported from file',
+            data: parsedData,
+            createdAt: now,
+            isActive: false
+          };
+          return newResume;
+        } catch {
+          failedFiles.push(file.name);
+          return null;
+        }
+      })
+    );
+
+    results.forEach((resume) => {
+      if (resume) onAdd(resume);
+    });
+
+    if (failedFiles.length > 0) {
+      alert(`Error parsing JSON file(s): ${failedFiles.join(', ')}`);
+    }
+    if (selectedFiles.length > filesToImport.length) {
+      alert(`Only ${filesToImport.length} of ${selectedFiles.length} file(s) were imported due to the 25-resume limit.`);
+    }
   };
 
   return (
@@ -121,7 +144,7 @@ export const MasterResumeManager: React.FC<MasterResumeManagerProps> = ({
            <button onClick={handleImportCurrent} disabled={resumes.length >= 25} className="flex-1 flex items-center justify-center gap-2 text-xs font-bold bg-white/5 py-2 rounded-lg hover:bg-white/10 disabled:opacity-50">
              <FileText className="w-4 h-4" /> Import Current
            </button>
-           <input type="file" ref={fileInputRef} onChange={handleFileImport} accept=".json" className="hidden" />
+           <input type="file" ref={fileInputRef} onChange={handleFileImport} accept=".json" multiple className="hidden" />
            {isAdding ? (
              <div className="flex flex-1 gap-2">
                <input className={`flex-1 p-2 text-xs rounded-lg ${isDarkMode ? 'bg-white/10' : 'bg-black/10'}`} value={newName} onChange={e => setNewName(e.target.value)} placeholder="Name" />

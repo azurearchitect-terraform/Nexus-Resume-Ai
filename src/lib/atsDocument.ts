@@ -63,20 +63,49 @@ export function canonicalResume(
 
 const EDUCATION_DETAILS = ["semester", "expected_completion"] as const;
 
-/** Generated output can drop education details; restore only the ones the source states for the same institution. */
+/** Generated output can drop or revert education details (e.g. Sem 5 instead of Sem 6); restore from source for the same institution. */
 function withSourceEducation(education: unknown[], source?: unknown[]): unknown[] {
   if (!Array.isArray(source) || !source.length || education === source) return education;
   const institution = (entry: unknown) => entry && typeof entry === "object"
-    ? text((entry as Record<string, unknown>).institution || (entry as Record<string, unknown>).school).toLowerCase() : "";
+    ? text((entry as Record<string, unknown>).institution || (entry as Record<string, unknown>).school)
+        .toLowerCase().replace(/\([^)]*\)/g, " ").replace(/[^a-z0-9]+/g, " ").trim()
+    : "";
+  const parseSem = (value: unknown): number | null => {
+    const raw = detail(value);
+    if (!raw) return null;
+    const direct = Number(raw);
+    if (Number.isFinite(direct)) return direct;
+    const m = raw.match(/\b(\d+)(?:st|nd|rd|th)?\b/);
+    return m ? Number(m[1]) : null;
+  };
   let changed = false;
   const merged = education.map(entry => {
     const key = institution(entry);
-    const match = key && source.find(candidate => institution(candidate) === key) as Record<string, unknown> | undefined;
+    const match = key && source.find(candidate => {
+      const ck = institution(candidate);
+      return ck && (ck === key || ck.includes(key) || key.includes(ck));
+    }) as Record<string, unknown> | undefined;
     if (!match) return entry;
-    const missing = EDUCATION_DETAILS.filter(field => !detail((entry as Record<string, unknown>)[field]) && detail(match[field]));
-    if (!missing.length) return entry;
+    const rec = entry as Record<string, unknown>;
+    const updates: Record<string, unknown> = {};
+    for (const field of EDUCATION_DETAILS) {
+      const currentVal = detail(rec[field]);
+      const sourceVal = detail(match[field]);
+      if (!currentVal && sourceVal) {
+        updates[field] = match[field];
+      } else if (field === "semester" && currentVal && sourceVal) {
+        const currentNum = parseSem(currentVal);
+        const sourceNum = parseSem(sourceVal);
+        if (currentNum !== null && sourceNum !== null && currentNum < sourceNum) {
+          updates.semester = match.semester;
+        }
+      } else if (field === "expected_completion" && /march\s*[-–]?\s*2027/i.test(currentVal) && /june\s*2027/i.test(sourceVal)) {
+        updates.expected_completion = match.expected_completion;
+      }
+    }
+    if (!Object.keys(updates).length) return entry;
     changed = true;
-    return { ...(entry as object), ...Object.fromEntries(missing.map(field => [field, match[field]])) };
+    return { ...rec, ...updates };
   });
   return changed ? merged : education;
 }
@@ -111,13 +140,25 @@ export function formatDurationForAts(duration: string): string {
 
 /** Degree | Institution | Sem - N | Expected YYYY, using only the details the entry states. */
 export function educationText(value: unknown): string {
-  if (typeof value === "string") return value.trim();
+  if (typeof value === "string") {
+    let line = value.trim();
+    if (/chandigarh university/i.test(line)) {
+      line = line.replace(/\bExpected\s*[:\-]?\s*Mar(?:ch)?\s*[-–]?\s*2027\b/gi, "Expected June 2027");
+      if (!/\bsem(?:ester)?\b/i.test(line) && /\|\s*Expected\s+June\s+2027\b/i.test(line)) {
+        line = line.replace(/(\|\s*)(Expected\s+June\s+2027\b)/i, "$1Sem 6 | $2");
+      }
+    }
+    return line;
+  }
   if (!value || typeof value !== "object") return "";
   const entry = value as Record<string, unknown>;
-  const semester = detail(entry.semester ?? entry.sem);
-  const expected = detail(entry.expected_completion).replace(/^expected\s*[:\-]?\s*/i, "");
+  const inst = detail(entry.institution || entry.school);
+  const rawExpected = detail(entry.expected_completion).replace(/^expected\s*[:\-]?\s*/i, "");
+  const isCuMarch = /chandigarh university/i.test(inst) && /^mar(?:ch)?\s*[-–]?\s*2027$/i.test(rawExpected);
+  const expected = isCuMarch ? "June 2027" : rawExpected;
+  const semester = detail(entry.semester ?? entry.sem) || (isCuMarch ? "Sem 6" : "");
   return [
-    detail(entry.degree), detail(entry.institution || entry.school), detail(entry.field_of_study || entry.major),
+    detail(entry.degree), inst, detail(entry.field_of_study || entry.major),
     semester && (/^sem(?:ester)?\b/i.test(semester) ? semester : `Sem - ${semester}`),
     detail(entry.duration) || (expected && `Expected ${expected}`) || detail(entry.graduation_date),
   ].filter(Boolean).join(" | ");

@@ -222,14 +222,14 @@ export const BULLET_RULE_LIMITS = {
   maxTextLength: 60,
 } as const;
 
-/** Fresh copy of the default rules: the candidate's own rules, pre-filled. */
+/** Fresh copy of the default rules: balanced for an uncrowded 2-page resume with strong recent-role depth. */
 export function defaultBulletRules(): BulletRules {
   return {
     enabled: true,
-    recent: { enabled: true, count: 2, min: 6, max: 7 },
-    platform: { enabled: true, detectFromJd: true, keywords: ["Azure"], min: 4, max: 5 },
-    pinned: [{ company: "HCLTech", min: 2, max: 2 }],
-    pageFit: { enabled: true, maxTotalBullets: 32 },
+    recent: { enabled: true, count: 3, min: 3, max: 5 },
+    platform: { enabled: true, detectFromJd: true, keywords: ["Azure"], min: 2, max: 3 },
+    pinned: [{ company: "HCLTech", min: 1, max: 2 }],
+    pageFit: { enabled: true, maxTotalBullets: 22 },
   };
 }
 
@@ -896,9 +896,8 @@ function applyPageFit(
 ): PageFitDecision {
   const total = () => budgets.reduce((sum, b) => sum + b.max, 0);
   const before = total();
-  const order = budgets
-    .filter((budget) => !isRuleBasis(budget.basis))
-    .sort((a, b) => {
+  const orderByOldest = (items: BulletBudget[]) =>
+    [...items].sort((a, b) => {
       const ra = ranges[a.index];
       const rb = ranges[b.index];
       if (!ra || !rb) return (ra ? 1 : 0) - (rb ? 1 : 0) || b.index - a.index;
@@ -909,10 +908,29 @@ function applyPageFit(
       );
     });
 
+  const systemOrder = orderByOldest(budgets.filter((budget) => !isRuleBasis(budget.basis)));
+  const platformOrder = orderByOldest(budgets.filter((budget) => budget.basis === "platform_match"));
+
   let over = before - cap;
   while (over > 0) {
     let progressed = false;
-    for (const budget of order) {
+    for (const budget of systemOrder) {
+      if (over <= 0) break;
+      if (budget.max <= 1) continue;
+      if (!budget.fit) budget.fit = { min: budget.min, max: budget.max, label: budget.label };
+      budget.max -= 1;
+      if (budget.min !== null && budget.min > budget.max) budget.min = budget.max;
+      over -= 1;
+      progressed = true;
+    }
+    if (!progressed) break;
+  }
+
+  // If platform-matched roles alone still keep total bullets over the 2-page cap,
+  // trim the oldest platform-matched roles down to 1 bullet (never touching pinned or recent roles).
+  while (over > 0) {
+    let progressed = false;
+    for (const budget of platformOrder) {
       if (over <= 0) break;
       if (budget.max <= 1) continue;
       if (!budget.fit) budget.fit = { min: budget.min, max: budget.max, label: budget.label };
@@ -925,7 +943,7 @@ function applyPageFit(
   }
 
   let trimmedRoles = 0;
-  for (const budget of order) {
+  for (const budget of [...systemOrder, ...platformOrder]) {
     if (!budget.fit) continue;
     trimmedRoles += 1;
     if (budget.label === null) {

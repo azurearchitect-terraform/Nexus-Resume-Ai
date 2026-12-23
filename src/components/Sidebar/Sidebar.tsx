@@ -157,8 +157,9 @@ export const Sidebar = () => {
   ];
 
   const engines = [
-    { id: 'gemini-3-flash-preview', name: 'Gemini 3 Flash', desc: 'Fast & Lightweight', icon: Zap },
-    { id: 'gemini-3.1-pro-preview', name: 'Gemini 3.1 Pro', desc: 'Powerful & Accurate', icon: Cpu },
+    { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', desc: 'Fastest Gemini 4', icon: Zap },
+    { id: 'gemini-4-neon', name: 'Gemini 4 Neon', desc: 'Balanced Frontier', icon: Cpu },
+    { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', desc: 'Deep Reasoning', icon: Cpu },
   ];
 
   return (
